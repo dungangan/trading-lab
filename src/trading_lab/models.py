@@ -101,6 +101,14 @@ class RiskConfig(BaseModel):
     max_open_positions: int = 4
     max_new_entries_per_day: int = 3
     stop_loss_pct: Decimal = Decimal("0.08")
+    # Stops are placed on this price grid, rounded down. One cent is the real US
+    # tick; backtests on split-adjusted history use a finer grid because a cent
+    # is a large step on a $0.40 adjusted price (spec 12, M3).
+    stop_tick: Decimal = Decimal("0.01")
+    # When set, the stop is `fill - stop_atr_multiple * indicators[stop_atr_key]`
+    # from the entry signal instead of `stop_loss_pct` below the fill.
+    stop_atr_multiple: Decimal | None = None
+    stop_atr_key: str = "atr10"
 
 
 class EngineConfig(BaseModel):
@@ -160,6 +168,7 @@ class FillRecord(BaseModel):
     fill_price: Decimal  # effective price after slippage
     commission: Decimal
     slippage: Decimal  # slippage cost in currency (qty * |fill_price - raw_price|)
+    stop_price: Decimal | None = None  # BUY only: the protective stop set at entry
 
 
 class EquitySnapshot(BaseModel):

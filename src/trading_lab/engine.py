@@ -161,6 +161,12 @@ class _Engine:
                             reject_reason=f"size rounds to 0 shares at {price} (equity {equity})")
             return
 
+        stop = self._entry_stop(order, price)
+        if stop is None:
+            self._set_order(order, status="rejected", qty=0,
+                            reject_reason=f"ATR stop needs indicator {r.stop_atr_key!r} on the entry signal")
+            return
+
         value = qty * price
         commission = value * fees.commission_rate
         checks = {
@@ -175,9 +181,23 @@ class _Engine:
 
         self.res.cash -= value + commission
         self.res.positions[order.symbol] = Position(
-            symbol=order.symbol, qty=qty, avg_price=price,
-            stop_price=risk.protective_stop_price(price, r.stop_loss_pct), opened_at=day)
-        self._record_fill(self._set_order(order, status="filled", qty=qty), day, raw, price, commission)
+            symbol=order.symbol, qty=qty, avg_price=price, stop_price=stop, opened_at=day)
+        self._record_fill(self._set_order(order, status="filled", qty=qty), day, raw, price, commission,
+                          stop_price=stop)
+
+    def _entry_stop(self, order: OrderRecord, price: Decimal) -> Decimal | None:
+        """Protective stop for a BUY filled at `price`; None if the ATR it needs is missing."""
+        r = self.cfg.risk
+        if r.stop_atr_multiple is None:
+            return risk.protective_stop_price(price, r.stop_loss_pct, r.stop_tick)
+        # The ATR comes from the entry signal, i.e. from bars up to the signal bar's
+        # close. It is known before this fill, so there is no lookahead.
+        alert_id = self.res.decisions[order.decision_id - 1].alert_id
+        indicators = self.res.alerts[alert_id - 1].signal.indicators or {}
+        atr = indicators.get(r.stop_atr_key)
+        if atr is None:
+            return None
+        return risk.atr_stop_price(price, atr, r.stop_atr_multiple, r.stop_tick)
 
     def _fill_sell(self, order: OrderRecord, day: date, raw: Decimal | None = None) -> None:
         """Sell at `raw` (default: today's open). Stop exits pass the stop fill price."""
@@ -202,11 +222,11 @@ class _Engine:
         self._record_fill(self._set_order(order, status="filled"), day, raw, price, commission)
 
     def _record_fill(self, order: OrderRecord, day: date, raw: Decimal, price: Decimal,
-                     commission: Decimal) -> None:
+                     commission: Decimal, stop_price: Decimal | None = None) -> None:
         self.res.fills.append(FillRecord(
             id=len(self.res.fills) + 1, order_id=order.id, symbol=order.symbol, side=order.side,
             qty=order.qty, fill_date=day, raw_price=raw, fill_price=price, commission=commission,
-            slippage=order.qty * abs(price - raw)))
+            slippage=order.qty * abs(price - raw), stop_price=stop_price))
 
     # --- step 2: protective stops during the day ---------------------------------
 
@@ -315,8 +335,7 @@ def rebuild_from_fills(fills: Iterable[FillRecord], config: EngineConfig | None 
         if f.side == "BUY":
             cash -= f.qty * f.fill_price + f.commission
             positions[f.symbol] = Position(
-                symbol=f.symbol, qty=f.qty, avg_price=f.fill_price,
-                stop_price=risk.protective_stop_price(f.fill_price, cfg.risk.stop_loss_pct),
+                symbol=f.symbol, qty=f.qty, avg_price=f.fill_price, stop_price=f.stop_price,
                 opened_at=f.fill_date)
         else:
             cash += f.qty * f.fill_price - f.commission

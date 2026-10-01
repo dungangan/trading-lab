@@ -90,13 +90,23 @@ def max_affordable_qty(cash: Decimal, price: Decimal, commission_rate: Decimal) 
 CENT = Decimal("0.01")
 
 
-def protective_stop_price(fill_price: Decimal, stop_pct: Decimal) -> Decimal:
-    """Stop sits `stop_pct` below the (effective) entry fill price, on a whole cent.
+def protective_stop_price(fill_price: Decimal, stop_pct: Decimal, tick: Decimal = CENT) -> Decimal:
+    """Stop sits `stop_pct` below the (effective) entry fill price, on the tick grid.
 
     Real stop orders are placed on the price tick (one cent for US stocks).
     Rounding DOWN keeps the stop at least `stop_pct` away, never tighter.
     """
-    return (fill_price * (1 - stop_pct)).quantize(CENT, rounding=ROUND_FLOOR)
+    return (fill_price * (1 - stop_pct)).quantize(tick, rounding=ROUND_FLOOR)
+
+
+def atr_stop_price(fill_price: Decimal, atr: Decimal, multiple: Decimal,
+                   tick: Decimal = CENT) -> Decimal:
+    """Volatility stop: `multiple` ATRs below the fill, rounded down to the tick.
+
+    Never below one tick: an ATR wider than the price would otherwise give a
+    zero or negative stop, which is no stop at all.
+    """
+    return max(tick, (fill_price - multiple * atr).quantize(tick, rounding=ROUND_FLOOR))
 
 
 def stop_fill_price(bar_open: Decimal, bar_low: Decimal, stop: Decimal) -> Decimal | None:

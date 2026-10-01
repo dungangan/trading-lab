@@ -59,7 +59,8 @@ CREATE TABLE IF NOT EXISTS fills (
     raw_price   TEXT NOT NULL,
     fill_price  TEXT NOT NULL,
     commission  TEXT NOT NULL,
-    slippage    TEXT NOT NULL
+    slippage    TEXT NOT NULL,
+    stop_price  TEXT  -- BUY only: protective stop set at entry
 );
 CREATE TABLE IF NOT EXISTS positions (
     symbol     TEXT PRIMARY KEY,
@@ -105,9 +106,10 @@ def save_result(conn: sqlite3.Connection, result: EngineResult, received_at: str
             [(o.id, o.decision_id, o.origin, o.symbol, o.side, o.qty, o.created_on.isoformat(),
               o.status, o.reject_reason) for o in result.orders])
         conn.executemany(
-            "INSERT INTO fills VALUES (?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO fills VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             [(f.id, f.order_id, f.symbol, f.side, f.qty, f.fill_date.isoformat(), str(f.raw_price),
-              str(f.fill_price), str(f.commission), str(f.slippage)) for f in result.fills])
+              str(f.fill_price), str(f.commission), str(f.slippage),
+              None if f.stop_price is None else str(f.stop_price)) for f in result.fills])
         conn.executemany(
             "INSERT INTO equity_snapshots VALUES (?,?,?,?)",
             [(s.date.isoformat(), str(s.cash), str(s.positions_value), str(s.equity))
@@ -122,10 +124,11 @@ def save_result(conn: sqlite3.Connection, result: EngineResult, received_at: str
 def load_fills(conn: sqlite3.Connection) -> list[FillRecord]:
     rows = conn.execute(
         "SELECT id, order_id, symbol, side, qty, fill_date, raw_price, fill_price, commission,"
-        " slippage FROM fills ORDER BY id").fetchall()
+        " slippage, stop_price FROM fills ORDER BY id").fetchall()
     return [FillRecord(id=r[0], order_id=r[1], symbol=r[2], side=r[3], qty=r[4],
                        fill_date=date.fromisoformat(r[5]), raw_price=Decimal(r[6]),
-                       fill_price=Decimal(r[7]), commission=Decimal(r[8]), slippage=Decimal(r[9]))
+                       fill_price=Decimal(r[7]), commission=Decimal(r[8]), slippage=Decimal(r[9]),
+                       stop_price=None if r[10] is None else Decimal(r[10]))
             for r in rows]
 
 

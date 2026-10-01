@@ -83,6 +83,18 @@ class CsvSignalSource:
                 yield RawAlert(raw_payload=raw, fields=fields)
 
 
+def write_signals_csv(rows: Iterable[dict[str, Any]], path: str | Path) -> None:
+    """Write signal rows in the format CsvSignalSource reads back exactly.
+    Numbers are written as strings, so Decimals round-trip without float error."""
+    with Path(path).open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow([*SIGNAL_COLUMNS, "indicators"])
+        for r in rows:
+            ind = r.get("indicators")
+            w.writerow([*(r[c] for c in SIGNAL_COLUMNS),
+                        json.dumps({k: str(v) for k, v in ind.items()}, sort_keys=True) if ind else ""])
+
+
 class ListSignalSource:
     """In-memory source, mostly for tests."""
 
@@ -132,6 +144,14 @@ class InMemoryPriceSource:
     def bars(self) -> Iterator[Bar]:
         for sym in sorted(self._by_symbol):
             yield from self._by_symbol[sym]
+
+    def symbols(self) -> list[str]:
+        return sorted(self._by_symbol)
+
+    def clipped(self, start: date | None = None, end: date | None = None) -> InMemoryPriceSource:
+        """The same prices restricted to [start, end]."""
+        return InMemoryPriceSource(b for b in self.bars()
+                                   if (start is None or b.date >= start) and (end is None or b.date <= end))
 
     def write_csv(self, path: str | Path) -> None:
         """Freeze these prices to a file that CsvPriceSource reads back bar-for-bar."""

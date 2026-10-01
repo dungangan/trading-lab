@@ -167,3 +167,12 @@ Spec is considered frozen for M1 once the owner starts implementation. Changes a
 - `orders` gains `origin` (`signal` | `stop`); stop exits have no decision, so `decision_id` is NULL for them (schema change, DECIDED).
 - Equity snapshots are end-of-day, one per trading day, positions marked at their last close on or before that day (DECIDED).
 - Protective stop prices are rounded DOWN to a whole cent (the US stock tick), so a stop is never tighter than 8% (DECIDED by owner).
+
+### 2026-10-01 (M3)
+
+- Strategies (DECIDED by owner, from the owner's notes): besides the spec baseline `sma50_200` (section 4b rule, 8% stop), two rules from Covel, *Trend Following*: `sma50_100_atr` (SMA50 crosses SMA100; exit on the cross back) and `donchian100_atr` (close above the previous 100 bars' highest high; exit on a close below their lowest low). Both long only (the originals also go short) and both use a stop 4 x ATR(10) below the fill, ATR taken from the entry signal's bar. All three share the section 6 sizing and limits.
+- Donchian variant: Covel enters intraday on a stop order at the band; here the breakout is confirmed on the close and filled at the next open, like every other signal (DECIDED).
+- ATR = simple average of the last 10 true ranges (Covel's description), not Wilder smoothing (DECIDED).
+- Backtests place stops on a 0.0001 grid instead of whole cents: on split-adjusted history NVDA trades near $0.28 in 2006, where one cent is a 3.5% step. Live/paper keeps cents (DECIDED).
+- Same-day entries beyond the 3-per-day limit are taken in alphabetical symbol order (a known, minor bias) (DECIDED).
+- Daily job: as-of = last session closed before 18:00 New York time; prices frozen per as-of date and reused on rerun; each run replays the whole paper period into a fresh DB. OPEN QUESTION for live operation: a dividend re-scales adjusted history, which slightly restates earlier paper fills in the next day's run.

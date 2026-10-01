@@ -16,6 +16,25 @@ def flat_bars(symbol: str, days: int, price: str = "100", start: date = START) -
             for i in range(days)]
 
 
+def random_bars(symbol: str, n: int, seed: int, start: date = START, price: float = 100.0) -> list[Bar]:
+    """Seeded random walk with consistent OHLC and overnight gaps. Deterministic."""
+    import random
+
+    rng = random.Random(seed)
+    q = Decimal("0.0001")
+    bars, close = [], price
+    for i in range(n):
+        o = close * (1 + rng.gauss(0, 0.006))
+        c = o * (1 + rng.gauss(0.0004, 0.015))
+        h = max(o, c) * (1 + abs(rng.gauss(0, 0.005)))
+        lo = min(o, c) * (1 - abs(rng.gauss(0, 0.005)))
+        O, H, L, C = (Decimal(repr(x)).quantize(q) for x in (o, h, lo, c))
+        bars.append(Bar(symbol=symbol, date=start + timedelta(days=i), open=O,
+                        high=max(O, H, C), low=min(O, L, C), close=C))
+        close = c
+    return bars
+
+
 def sig(symbol: str, day: date, signal: str = "entry_long", close: str = "100", **extra) -> dict:
     row = {"symbol": symbol, "timeframe": "1D", "bar_time": day.isoformat(), "close": close,
            "signal": signal, "rule": "sma50_cross_up_sma200_filter"}
