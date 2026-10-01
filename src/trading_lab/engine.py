@@ -1,0 +1,275 @@
+"""Deterministic paper engine (spec sections 5 and 7).
+
+`run()` is a pure function: same alerts + same prices + same config -> same
+result, every time. It does no I/O; storage.py persists what it returns.
+
+Timeline for one trading day T, in this order:
+  1. Pending orders fill at T's OPEN (orders were created on an earlier bar's
+     close, so this is the "next trading day's open" rule). SELLs before BUYs
+     so that exits free up cash and exposure room for entries.
+  2. Alerts whose bar closed on T are decided. Accepted ones become pending
+     orders for the next bar. Nothing ever fills at the alert bar's close.
+
+Not in M1 (spec puts it in M2): evaluating protective stops against daily bars
+inside this loop. The stop price is already computed and stored on each
+position, and the fill rule itself lives in risk.stop_fill_price.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal
+
+from pydantic import ValidationError
+
+from . import risk
+from .models import (
+    AlertRecord,
+    DecisionRecord,
+    EngineConfig,
+    FillRecord,
+    OrderRecord,
+    Position,
+    Signal,
+)
+from .sources import PriceSource, RawAlert
+
+
+@dataclass
+class EngineResult:
+    alerts: list[AlertRecord] = field(default_factory=list)
+    decisions: list[DecisionRecord] = field(default_factory=list)
+    orders: list[OrderRecord] = field(default_factory=list)
+    fills: list[FillRecord] = field(default_factory=list)
+    cash: Decimal = Decimal("0")
+    positions: dict[str, Position] = field(default_factory=dict)
+
+
+def ingest(raw_alerts: Iterable[RawAlert]) -> list[AlertRecord]:
+    """Validate and dedupe alerts. Every alert gets a record, accepted or not.
+
+    Not checked here: the shared secret and staleness. Both are properties of
+    live delivery (webhook, wall clock) and belong to the M5 webhook source; a
+    replayed historical file is stale by definition.
+    """
+    records: list[AlertRecord] = []
+    seen: set[tuple] = set()
+    for i, raw in enumerate(raw_alerts, start=1):
+        if raw.fields is None:
+            records.append(AlertRecord(id=i, raw_payload=raw.raw_payload, signal=None,
+                                       status="rejected", reject_reason="malformed payload"))
+            continue
+        try:
+            sig = Signal.model_validate(raw.fields)
+        except ValidationError as e:
+            reason = "; ".join(f"{'.'.join(map(str, err['loc'])) or 'payload'}: {err['msg']}"
+                               for err in e.errors())
+            records.append(AlertRecord(id=i, raw_payload=raw.raw_payload, signal=None,
+                                       status="rejected", reject_reason=reason))
+            continue
+        if sig.dedupe_key in seen:
+            records.append(AlertRecord(id=i, raw_payload=raw.raw_payload, signal=sig,
+                                       status="duplicate",
+                                       reject_reason="duplicate of symbol+bar_time+signal"))
+            continue
+        seen.add(sig.dedupe_key)
+        records.append(AlertRecord(id=i, raw_payload=raw.raw_payload, signal=sig, status="accepted"))
+    return records
+
+
+class _Engine:
+    def __init__(self, prices: PriceSource, config: EngineConfig):
+        self.prices = prices
+        self.cfg = config
+        self.res = EngineResult(cash=config.start_cash)
+
+    # --- valuation (never looks at data from later in the day than "now") -------
+
+    def _mark_at_open(self, symbol: str, day: date) -> Decimal:
+        bar = self.prices.bar(symbol, day)
+        if bar is not None:
+            return bar.open
+        prev = self.prices.last_bar_on_or_before(symbol, day)
+        if prev is None:
+            raise ValueError(f"no price for open position {symbol} on/before {day}")
+        return prev.close
+
+    def _exposure_at_open(self, day: date) -> Decimal:
+        return sum((p.qty * self._mark_at_open(s, day) for s, p in self.res.positions.items()),
+                   Decimal("0"))
+
+    # --- helpers ---------------------------------------------------------------
+
+    def _pending(self, symbol: str | None = None, side: str | None = None) -> list[OrderRecord]:
+        return [o for o in self.res.orders if o.status == "pending"
+                and (symbol is None or o.symbol == symbol)
+                and (side is None or o.side == side)]
+
+    def _snapshot(self, checks: dict[str, tuple[bool, str]]) -> str:
+        return json.dumps({"risk": self.cfg.risk.model_dump(mode="json"),
+                           "checks": {k: {"allowed": a, "reason": r} for k, (a, r) in checks.items()}},
+                          sort_keys=True)
+
+    def _decide(self, alert: AlertRecord, day: date, action: str, accepted: bool,
+                reason: str, checks: dict[str, tuple[bool, str]] | None = None) -> DecisionRecord:
+        d = DecisionRecord(id=len(self.res.decisions) + 1, alert_id=alert.id, decision_date=day,
+                           proposed_action=action, accepted=accepted, reason=reason,
+                           rule_snapshot=self._snapshot(checks or {}))
+        self.res.decisions.append(d)
+        return d
+
+    def _order(self, decision: DecisionRecord, symbol: str, side: str, day: date,
+               qty: int | None) -> None:
+        self.res.orders.append(OrderRecord(id=len(self.res.orders) + 1, decision_id=decision.id,
+                                           symbol=symbol, side=side, created_on=day,
+                                           status="pending", qty=qty))
+
+    def _set_order(self, order: OrderRecord, **changes) -> OrderRecord:
+        new = order.model_copy(update=changes)
+        self.res.orders[order.id - 1] = new
+        return new
+
+    # --- step 1: fills at the open ---------------------------------------------
+
+    def fill_pending(self, day: date) -> None:
+        due = [o for o in self._pending() if o.created_on < day
+               and self.prices.bar(o.symbol, day) is not None]
+        for o in sorted(due, key=lambda o: (o.side != "SELL", o.id)):
+            if o.side == "SELL":
+                self._fill_sell(o, day)
+            else:
+                self._fill_buy(o, day)
+
+    def _fill_buy(self, order: OrderRecord, day: date) -> None:
+        r = self.cfg.risk
+        fees = self.cfg.instrument(order.symbol).fees
+        raw = self.prices.bar(order.symbol, day).open
+        price = raw * (1 + fees.slippage_rate)
+
+        exposure = self._exposure_at_open(day)
+        equity = self.res.cash + exposure
+        qty = min(risk.size_position(equity, exposure, price, r.max_position_pct, r.max_exposure_pct),
+                  risk.max_affordable_qty(self.res.cash, price, fees.commission_rate))
+        if qty <= 0:
+            self._set_order(order, status="rejected", qty=0,
+                            reject_reason=f"size rounds to 0 shares at {price} (equity {equity})")
+            return
+
+        value = qty * price
+        commission = value * fees.commission_rate
+        checks = {
+            "position_size": risk.check_position_size(value, equity, r.max_position_pct),
+            "total_exposure": risk.check_total_exposure(exposure, value, equity, r.max_exposure_pct),
+            "cash": risk.check_cash(self.res.cash, value + commission),
+        }
+        failed = [f"{k}: {why}" for k, (ok, why) in checks.items() if not ok]
+        if failed:
+            self._set_order(order, status="rejected", qty=qty, reject_reason="; ".join(failed))
+            return
+
+        self.res.cash -= value + commission
+        self.res.positions[order.symbol] = Position(
+            symbol=order.symbol, qty=qty, avg_price=price,
+            stop_price=risk.protective_stop_price(price, r.stop_loss_pct), opened_at=day)
+        self._record_fill(self._set_order(order, status="filled", qty=qty), day, raw, price, commission)
+
+    def _fill_sell(self, order: OrderRecord, day: date) -> None:
+        pos = self.res.positions.get(order.symbol)
+        held = pos.qty if pos else 0
+        ok, why = risk.check_long_only(held, order.qty or 0)
+        if not ok:
+            self._set_order(order, status="rejected", reject_reason=why)
+            return
+        fees = self.cfg.instrument(order.symbol).fees
+        raw = self.prices.bar(order.symbol, day).open
+        price = raw * (1 - fees.slippage_rate)
+        proceeds = order.qty * price
+        commission = proceeds * fees.commission_rate
+        self.res.cash += proceeds - commission
+        if order.qty == held:
+            del self.res.positions[order.symbol]
+        else:
+            self.res.positions[order.symbol] = pos.model_copy(update={"qty": held - order.qty})
+        self._record_fill(self._set_order(order, status="filled"), day, raw, price, commission)
+
+    def _record_fill(self, order: OrderRecord, day: date, raw: Decimal, price: Decimal,
+                     commission: Decimal) -> None:
+        self.res.fills.append(FillRecord(
+            id=len(self.res.fills) + 1, order_id=order.id, symbol=order.symbol, side=order.side,
+            qty=order.qty, fill_date=day, raw_price=raw, fill_price=price, commission=commission,
+            slippage=order.qty * abs(price - raw)))
+
+    # --- step 2: decisions at the close ----------------------------------------
+
+    def decide(self, alert: AlertRecord, day: date) -> None:
+        sig = alert.signal
+        sym = sig.symbol
+        if sig.signal == "entry_long":
+            if sym in self.res.positions or self._pending(sym, "BUY"):
+                self._decide(alert, day, "NONE", False, "ignored: position already open or entry pending")
+                return
+            r = self.cfg.risk
+            open_count = len(self.res.positions) + len(self._pending(side="BUY"))
+            entries_today = sum(1 for d in self.res.decisions
+                                if d.decision_date == day and d.proposed_action == "BUY" and d.accepted)
+            checks = {
+                "max_open_positions": risk.check_max_open_positions(open_count, r.max_open_positions),
+                "daily_entries": risk.check_daily_entries(entries_today, r.max_new_entries_per_day),
+            }
+            failed = [f"{k}: {why}" for k, (ok, why) in checks.items() if not ok]
+            if failed:
+                self._decide(alert, day, "BUY", False, "rejected: " + "; ".join(failed), checks)
+                return
+            d = self._decide(alert, day, "BUY", True, "accepted: fills at next trading day's open", checks)
+            self._order(d, sym, "BUY", day, qty=None)  # sized at the fill, from that open
+        else:  # exit_long
+            pos = self.res.positions.get(sym)
+            if pos is None or self._pending(sym, "SELL"):
+                self._decide(alert, day, "NONE", False, "ignored: no open position or exit pending")
+                return
+            d = self._decide(alert, day, "SELL", True,
+                             "accepted: sell full position at next trading day's open")
+            self._order(d, sym, "SELL", day, qty=pos.qty)
+
+
+def run(raw_alerts: Iterable[RawAlert], prices: PriceSource, config: EngineConfig | None = None
+        ) -> EngineResult:
+    eng = _Engine(prices, config or EngineConfig())
+    eng.res.alerts = ingest(raw_alerts)
+
+    by_day: dict[date, list[AlertRecord]] = {}
+    for a in eng.res.alerts:
+        if a.status == "accepted":
+            by_day.setdefault(a.signal.bar_time, []).append(a)
+
+    for day in sorted(set(prices.trading_days()) | set(by_day)):
+        eng.fill_pending(day)
+        for alert in by_day.get(day, []):
+            eng.decide(alert, day)
+    return eng.res
+
+
+def rebuild_from_fills(fills: Iterable[FillRecord], config: EngineConfig | None = None
+                       ) -> tuple[Decimal, dict[str, Position]]:
+    """Recompute cash and positions from the fill log alone (spec 7: replay reproduces state)."""
+    cfg = config or EngineConfig()
+    cash = cfg.start_cash
+    positions: dict[str, Position] = {}
+    for f in sorted(fills, key=lambda f: f.id):
+        if f.side == "BUY":
+            cash -= f.qty * f.fill_price + f.commission
+            positions[f.symbol] = Position(
+                symbol=f.symbol, qty=f.qty, avg_price=f.fill_price,
+                stop_price=risk.protective_stop_price(f.fill_price, cfg.risk.stop_loss_pct),
+                opened_at=f.fill_date)
+        else:
+            cash += f.qty * f.fill_price - f.commission
+            pos = positions[f.symbol]
+            if f.qty == pos.qty:
+                del positions[f.symbol]
+            else:
+                positions[f.symbol] = pos.model_copy(update={"qty": pos.qty - f.qty})
+    return cash, positions
