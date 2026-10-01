@@ -1,0 +1,161 @@
+# AI Trading Lab: v0 Spec (paper-trading core)
+
+Status: DRAFT. Items marked (PROPOSED) are defaults chosen by the mentor, to be confirmed or changed by the owner.
+
+## 1. Purpose
+
+Build and run a pipeline end to end to learn how it behaves:
+signal -> deterministic decision -> risk rules -> own paper portfolio -> log -> daily e-mail report.
+
+Signal source for v0 (DECIDED): the same SMA rule computed in Python from daily bars. The owner has the free TradingView plan, which cannot send webhook alerts (webhooks need a paid plan, Essential or higher, plus 2FA). TradingView webhook ingestion stays in the design as an OPTIONAL later SignalSource, not a v0 dependency.
+
+This is a learning/infrastructure project, NOT an attempt to find trading edge. Do not draw conclusions about strategy quality from v0 results (see section 9).
+
+## 2. Non-goals (v0)
+
+- No LLM / AI agents anywhere in the decision path. (LLM comes later, in a narrow role, only after v0 is measurable.)
+- No real broker connection, no real money.
+- No attempt to automate TradingView's own Paper Trading account (no public API; browser automation is fragile and ToS-risky).
+- No web dashboard. CLI + daily text/Telegram/e-mail report is enough.
+- No EVE Online code yet, but the core must not block it (see section 8).
+- No shorting, no leverage, no options, no intraday.
+
+## 3. Instruments and timeframe
+
+- 5 liquid US symbols (PROPOSED): SPY, QQQ, AAPL, MSFT, NVDA.
+- Timeframe (PROPOSED): daily bars only. Alert fires on daily bar close.
+- Account currency (PROPOSED): USD, no FX modelling, to avoid a hidden complexity source. Start capital 10,000 USD.
+
+## 4. Signal source
+
+### 4a. v0: Python-computed signals (DECIDED)
+
+A daily job (after US market close) fetches daily bars via the PriceSource, evaluates the rule below for each symbol, and emits normalized signals (`entry_long` / `exit_long`) using the same schema as section 4b. Because it is the same rule on the same daily bars, this is functionally equivalent to a Pine alert, with fewer moving parts (no tunnel, no secret, no paid plan, no third-party delivery risk).
+
+### 4b. Optional later: TradingView webhook (Pine)
+
+Only built if the owner later gets a paid plan and wants to compare TradingView alerts against the Python signals (a useful cross-check for lookahead/bar-timing bugs). Not part of v0 acceptance.
+
+Pine strategy (PROPOSED, intentionally boring; same rule used by 4a):
+- entry_long: close crosses above SMA(50) AND SMA(50) > SMA(200)
+- exit_long: close crosses below SMA(50)
+
+TradingView's webhook cannot set custom headers (as far as known), so the shared secret goes in the JSON body.
+NOTE: webhook alerts require a paid TradingView plan (Essential or higher, verified Oct 2026) and 2FA. The owner is on the free plan, so everything in 4b is deferred. M1 must work with replayed signals from a CSV/JSON file and the Python signal job, and must not depend on TradingView.
+
+### Webhook payload schema (PROPOSED, to be frozen)
+
+```json
+{
+  "secret": "<shared secret>",
+  "symbol": "{{exchange}}:{{ticker}}",
+  "timeframe": "{{interval}}",
+  "bar_time": "{{time}}",
+  "close": {{close}},
+  "signal": "entry_long",
+  "rule": "sma50_cross_up_sma200_filter",
+  "indicators": { "sma50": {{plot("sma50")}}, "sma200": {{plot("sma200")}}, "rsi14": {{plot("rsi14")}} }
+}
+```
+
+`signal` is one of: `entry_long`, `exit_long`. Validate with a strict pydantic model; reject anything else.
+
+Handling rules:
+- Wrong secret -> 401, log and drop.
+- Duplicate alert (same symbol + bar_time + signal) -> ignored (idempotent), logged.
+- Stale alert (bar_time older than 3 days) -> rejected, logged.
+- Store the raw payload before any processing.
+
+## 5. Decision logic (v0, no AI)
+
+For each valid alert:
+- `entry_long`: propose BUY if no open position in that symbol; otherwise ignore.
+- `exit_long`: propose SELL of the full position if one is open; otherwise ignore.
+- Proposed orders pass through risk checks (section 6). Every outcome (accepted, rejected + reason) is written to the decision log.
+
+## 6. Risk rules (hard-coded functions, NOT agents) (PROPOSED values)
+
+- Max position size: 20% of current equity.
+- Max total exposure: 80% of equity (rest stays cash).
+- Max open positions: 4.
+- Max new entries per day: 3.
+- Protective stop: 8% below fill price; evaluated on daily bars (if low <= stop, fill at the stop, or at the open if the bar gaps below it).
+- Long only, no leverage, no negative cash.
+- Each rule is a small pure function with unit tests, returning (allowed: bool, reason: str).
+
+## 7. Paper engine (PROPOSED values)
+
+- Start cash: 10,000 USD.
+- Fill rule: BUY/SELL fills at the NEXT trading day's open after the alert bar. Never at the alert bar's close (that is lookahead).
+- Costs: commission 0.05% per side + slippage 0.05% per side, configurable.
+- Position size: floor(min(20% of equity, available exposure room) / fill price) whole shares.
+- Corporate actions: use split/dividend-adjusted data; document the choice in code.
+- Engine must be pure and deterministic: same alerts + same prices -> same portfolio. Replaying the log reproduces the state exactly.
+
+### Source independence (important)
+
+The engine knows nothing about TradingView or any specific market. Define interfaces:
+
+- `PriceSource`: returns open/high/low/close for (instrument, date). First implementation: yfinance (daily).
+- `SignalSource`: yields normalized signals. First implementation: TradingView webhook; second: CSV replay.
+- `Instrument`: symbol, currency, lot size, fee model.
+
+This keeps a later EVE Online adapter (different fees/taxes, order-book liquidity) a drop-in, not a rewrite.
+
+## 8. Storage (SQLite, stdlib `sqlite3` + pydantic models)
+
+Tables:
+- `alerts` (id, received_at, raw_payload, parsed fields, status, reject_reason)
+- `decisions` (id, alert_id, proposed_action, accepted, reason, rule_snapshot)
+- `orders` (id, decision_id, side, qty, created_at, status)
+- `fills` (id, order_id, fill_date, fill_price, commission, slippage)
+- `positions` (symbol, qty, avg_price, stop_price, opened_at)
+- `equity_snapshots` (date, cash, positions_value, equity)
+
+Nothing is ever updated destructively except `positions`; everything else is append-only so the history can be audited.
+
+## 9. Success criteria (PROPOSED; written now to avoid fooling ourselves later)
+
+Functional (v0 is "done" when all hold):
+1. A CSV of historical alerts can be replayed and produces the same portfolio on every run.
+2. Duplicate, stale, malformed and wrong-secret alerts are handled as in section 4 (tested).
+3. Every risk rule has unit tests including edge cases (gap through stop, insufficient cash, exposure cap).
+4. A daily report is produced (equity, open positions, today's decisions with reasons, rejected alerts).
+5. Equity at any date can be recomputed from the log alone and matches the stored snapshot.
+
+Performance (what we may and may not claim):
+- No performance conclusions before at least 6 months of live paper operation AND at least 30 closed trades.
+- Always report next to: buy-and-hold SPY and equal-weight buy-and-hold of the 5 symbols; include max drawdown, turnover, and total costs paid.
+- In addition, backtest the same rule in Python on 10+ years of daily data and compare with live paper behaviour as a sanity check (large divergence = bug or lookahead).
+- Expected honest outcome: the strategy probably does not beat buy-and-hold. That is fine; the goal is a trustworthy pipeline.
+
+## 10. Stack
+
+Python 3.12, FastAPI (webhook), pydantic, sqlite3, pytest, uv for env management. Public URL for the webhook: ngrok/cloudflared for development; small VPS or cloud function for permanent use.
+
+## 11. Milestones
+
+- M1: core engine + risk functions + SQLite + CSV replay of signals + tests. No network, no TradingView.
+- M2: yfinance PriceSource, next-open fills, stop handling, daily equity snapshots.
+- M3: Python SignalSource (SMA rule on daily bars) + idempotent daily job; backtest of the same rule on 10+ years for sanity comparison.
+- M4: daily e-mail report (plain text first; SMTP or a transactional e-mail API; credentials via environment variables, never in the repo).
+- M5 (optional, needs paid TradingView plan + 2FA): FastAPI webhook SignalSource with validation, secret, idempotency, tunnel; Pine strategy; compare with M3 signals.
+- M6 (later): narrow LLM layer (news summary, "why this setup is good/bad"), evaluated against the no-AI baseline.
+- M7 (later): EVE Online adapter on the same engine, advisor-only (never automate the game client).
+
+## 12. Decisions log
+
+- Daily report channel: e-mail (DECIDED).
+- TradingView plan: free, no webhooks, so Python-computed signals for v0 (DECIDED).
+- Risk and cost numbers in sections 6 and 7: accepted as proposed (DECIDED).
+- Symbols, daily timeframe, USD account, SMA rule: accepted as proposed (DECIDED, no objections raised).
+
+Spec is considered frozen for M1 once the owner starts implementation. Changes after that go in this log with a date.
+
+### 2026-10-01 (after M1)
+
+- Next-open fill rule (section 7) implemented in M1 instead of M2: the engine needs a fill rule, and any other rule would be lookahead or throwaway code (DECIDED).
+- Replay does not check the shared secret or staleness; both are properties of live delivery and belong to the M5 webhook. Malformed and duplicate alerts are checked in replay (DECIDED).
+- Protective stop is evaluated on the entry fill day too. The entry fills at the open and the stop is 8% below it, so on that day only the intraday low can trigger it, never a gap (DECIDED by owner).
+- Stop vs exit_long on the same day: no priority rule; events are processed in time order. Per trading day: (1) pending orders fill at the open, (2) stops are checked for positions still open, (3) signals at the close are decided. A stop that fires intraday makes a same-day exit_long a no-op ("no open position"); a pending exit_long fills at the open before any stop. A position is never sold twice (DECIDED).
+- Stop fills pay the same slippage as any other fill (0.05% per side, configurable), including gap fills at the open. Without it, stop exits would look cheaper than normal exits and flatter results (DECIDED).
