@@ -139,7 +139,8 @@ class DecisionRecord(BaseModel):
 
 class OrderRecord(BaseModel):
     id: int
-    decision_id: int
+    decision_id: int | None  # None for protective-stop exits, which no alert decided
+    origin: Literal["signal", "stop"] = "signal"
     symbol: str
     side: Side
     created_on: date
@@ -159,6 +160,15 @@ class FillRecord(BaseModel):
     fill_price: Decimal  # effective price after slippage
     commission: Decimal
     slippage: Decimal  # slippage cost in currency (qty * |fill_price - raw_price|)
+
+
+class EquitySnapshot(BaseModel):
+    """End-of-day valuation: open positions marked at their last close on or before `date`."""
+
+    date: date
+    cash: Decimal
+    positions_value: Decimal
+    equity: Decimal
 
 
 class Position(BaseModel):

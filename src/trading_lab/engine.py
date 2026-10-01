@@ -3,16 +3,17 @@
 `run()` is a pure function: same alerts + same prices + same config -> same
 result, every time. It does no I/O; storage.py persists what it returns.
 
-Timeline for one trading day T, in this order:
+Timeline for one trading day T, in this order (spec 12, 2026-10-01):
   1. Pending orders fill at T's OPEN (orders were created on an earlier bar's
      close, so this is the "next trading day's open" rule). SELLs before BUYs
      so that exits free up cash and exposure room for entries.
-  2. Alerts whose bar closed on T are decided. Accepted ones become pending
+  2. Protective stops are checked for every position still open, including
+     one bought at today's open. A pending exit_long has already filled in
+     step 1, so a position is never sold twice.
+  3. Alerts whose bar closed on T are decided. Accepted ones become pending
      orders for the next bar. Nothing ever fills at the alert bar's close.
-
-Not in M1 (spec puts it in M2): evaluating protective stops against daily bars
-inside this loop. The stop price is already computed and stored on each
-position, and the fill rule itself lives in risk.stop_fill_price.
+     An exit_long after a same-day stop finds no position and is a no-op.
+  4. An end-of-day equity snapshot is taken (trading days only).
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from .models import (
     AlertRecord,
     DecisionRecord,
     EngineConfig,
+    EquitySnapshot,
     FillRecord,
     OrderRecord,
     Position,
@@ -44,6 +46,7 @@ class EngineResult:
     decisions: list[DecisionRecord] = field(default_factory=list)
     orders: list[OrderRecord] = field(default_factory=list)
     fills: list[FillRecord] = field(default_factory=list)
+    snapshots: list[EquitySnapshot] = field(default_factory=list)
     cash: Decimal = Decimal("0")
     positions: dict[str, Position] = field(default_factory=dict)
 
@@ -176,7 +179,8 @@ class _Engine:
             stop_price=risk.protective_stop_price(price, r.stop_loss_pct), opened_at=day)
         self._record_fill(self._set_order(order, status="filled", qty=qty), day, raw, price, commission)
 
-    def _fill_sell(self, order: OrderRecord, day: date) -> None:
+    def _fill_sell(self, order: OrderRecord, day: date, raw: Decimal | None = None) -> None:
+        """Sell at `raw` (default: today's open). Stop exits pass the stop fill price."""
         pos = self.res.positions.get(order.symbol)
         held = pos.qty if pos else 0
         ok, why = risk.check_long_only(held, order.qty or 0)
@@ -184,7 +188,9 @@ class _Engine:
             self._set_order(order, status="rejected", reject_reason=why)
             return
         fees = self.cfg.instrument(order.symbol).fees
-        raw = self.prices.bar(order.symbol, day).open
+        if raw is None:
+            raw = self.prices.bar(order.symbol, day).open
+        # Same slippage on every sell, stop and gap fills included (spec 12).
         price = raw * (1 - fees.slippage_rate)
         proceeds = order.qty * price
         commission = proceeds * fees.commission_rate
@@ -202,7 +208,32 @@ class _Engine:
             qty=order.qty, fill_date=day, raw_price=raw, fill_price=price, commission=commission,
             slippage=order.qty * abs(price - raw)))
 
-    # --- step 2: decisions at the close ----------------------------------------
+    # --- step 2: protective stops during the day ---------------------------------
+
+    def check_stops(self, day: date) -> None:
+        for sym in sorted(self.res.positions):
+            pos = self.res.positions[sym]
+            bar = self.prices.bar(sym, day)
+            if bar is None:
+                continue
+            raw = risk.stop_fill_price(bar.open, bar.low, pos.stop_price)
+            if raw is None:
+                continue
+            order = OrderRecord(id=len(self.res.orders) + 1, decision_id=None, origin="stop",
+                                symbol=sym, side="SELL", created_on=day, status="pending",
+                                qty=pos.qty)
+            self.res.orders.append(order)
+            self._fill_sell(order, day, raw=raw)
+
+    # --- step 4: end-of-day valuation ------------------------------------------
+
+    def snapshot(self, day: date) -> None:
+        value = _positions_value(self.res.positions, self.prices, day)
+        self.res.snapshots.append(EquitySnapshot(date=day, cash=self.res.cash,
+                                                 positions_value=value,
+                                                 equity=self.res.cash + value))
+
+    # --- step 3: decisions at the close ----------------------------------------
 
     def decide(self, alert: AlertRecord, day: date) -> None:
         sig = alert.signal
@@ -245,11 +276,33 @@ def run(raw_alerts: Iterable[RawAlert], prices: PriceSource, config: EngineConfi
         if a.status == "accepted":
             by_day.setdefault(a.signal.bar_time, []).append(a)
 
-    for day in sorted(set(prices.trading_days()) | set(by_day)):
+    trading_days = set(prices.trading_days())
+    for day in sorted(trading_days | set(by_day)):
         eng.fill_pending(day)
+        eng.check_stops(day)
         for alert in by_day.get(day, []):
             eng.decide(alert, day)
+        if day in trading_days:
+            eng.snapshot(day)
     return eng.res
+
+
+def _positions_value(positions: dict[str, Position], prices: PriceSource, day: date) -> Decimal:
+    total = Decimal("0")
+    for sym, pos in positions.items():
+        bar = prices.last_bar_on_or_before(sym, day)
+        if bar is None:
+            raise ValueError(f"no price for open position {sym} on/before {day}")
+        total += pos.qty * bar.close
+    return total
+
+
+def equity_from_log(fills: Iterable[FillRecord], prices: PriceSource, day: date,
+                    config: EngineConfig | None = None) -> EquitySnapshot:
+    """Recompute end-of-day equity on `day` from the fill log and prices alone (spec 9, item 5)."""
+    cash, positions = rebuild_from_fills([f for f in fills if f.fill_date <= day], config)
+    value = _positions_value(positions, prices, day)
+    return EquitySnapshot(date=day, cash=cash, positions_value=value, equity=cash + value)
 
 
 def rebuild_from_fills(fills: Iterable[FillRecord], config: EngineConfig | None = None

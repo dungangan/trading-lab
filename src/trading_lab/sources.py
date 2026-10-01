@@ -4,9 +4,10 @@ The engine only sees these protocols. It knows nothing about TradingView,
 yfinance or any market.
 
 Corporate actions: prices are expected to be split- and dividend-adjusted.
-The M1 CSV source trusts the file; the M2 yfinance source will request
-adjusted data (auto_adjust=True). Mixing adjusted signals with unadjusted
-prices would silently corrupt fills, so both must come from the same basis.
+The CSV source trusts the file; the yfinance source requests adjusted data
+(auto_adjust=True) and is frozen to CSV before any replay. Mixing adjusted
+signals with unadjusted prices would silently corrupt fills, so both must come
+from the same basis.
 """
 
 from __future__ import annotations
@@ -127,6 +128,18 @@ class InMemoryPriceSource:
 
     def trading_days(self) -> list[date]:
         return sorted({d for days in self._days.values() for d in days})
+
+    def bars(self) -> Iterator[Bar]:
+        for sym in sorted(self._by_symbol):
+            yield from self._by_symbol[sym]
+
+    def write_csv(self, path: str | Path) -> None:
+        """Freeze these prices to a file that CsvPriceSource reads back bar-for-bar."""
+        with Path(path).open("w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["symbol", "date", "open", "high", "low", "close"])
+            for b in self.bars():
+                w.writerow([b.symbol, b.date.isoformat(), b.open, b.high, b.low, b.close])
 
 
 class CsvPriceSource(InMemoryPriceSource):

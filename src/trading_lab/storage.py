@@ -13,7 +13,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from .engine import EngineResult
-from .models import FillRecord, Position
+from .models import EquitySnapshot, FillRecord, Position
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS alerts (
@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS decisions (
 );
 CREATE TABLE IF NOT EXISTS orders (
     id            INTEGER PRIMARY KEY,
-    decision_id   INTEGER NOT NULL REFERENCES decisions(id),
+    decision_id   INTEGER REFERENCES decisions(id),  -- NULL for protective-stop exits
+    origin        TEXT NOT NULL CHECK (origin IN ('signal','stop')),
     symbol        TEXT NOT NULL,
     side          TEXT NOT NULL CHECK (side IN ('BUY','SELL')),
     qty           INTEGER,
@@ -100,13 +101,17 @@ def save_result(conn: sqlite3.Connection, result: EngineResult, received_at: str
             [(d.id, d.alert_id, d.decision_date.isoformat(), d.proposed_action, int(d.accepted),
               d.reason, d.rule_snapshot) for d in result.decisions])
         conn.executemany(
-            "INSERT INTO orders VALUES (?,?,?,?,?,?,?,?)",
-            [(o.id, o.decision_id, o.symbol, o.side, o.qty, o.created_on.isoformat(), o.status,
-              o.reject_reason) for o in result.orders])
+            "INSERT INTO orders VALUES (?,?,?,?,?,?,?,?,?)",
+            [(o.id, o.decision_id, o.origin, o.symbol, o.side, o.qty, o.created_on.isoformat(),
+              o.status, o.reject_reason) for o in result.orders])
         conn.executemany(
             "INSERT INTO fills VALUES (?,?,?,?,?,?,?,?,?,?)",
             [(f.id, f.order_id, f.symbol, f.side, f.qty, f.fill_date.isoformat(), str(f.raw_price),
               str(f.fill_price), str(f.commission), str(f.slippage)) for f in result.fills])
+        conn.executemany(
+            "INSERT INTO equity_snapshots VALUES (?,?,?,?)",
+            [(s.date.isoformat(), str(s.cash), str(s.positions_value), str(s.equity))
+             for s in result.snapshots])
         conn.execute("DELETE FROM positions")
         conn.executemany(
             "INSERT INTO positions VALUES (?,?,?,?,?)",
@@ -122,6 +127,13 @@ def load_fills(conn: sqlite3.Connection) -> list[FillRecord]:
                        fill_date=date.fromisoformat(r[5]), raw_price=Decimal(r[6]),
                        fill_price=Decimal(r[7]), commission=Decimal(r[8]), slippage=Decimal(r[9]))
             for r in rows]
+
+
+def load_snapshots(conn: sqlite3.Connection) -> list[EquitySnapshot]:
+    rows = conn.execute(
+        "SELECT date, cash, positions_value, equity FROM equity_snapshots ORDER BY date").fetchall()
+    return [EquitySnapshot(date=date.fromisoformat(r[0]), cash=Decimal(r[1]),
+                           positions_value=Decimal(r[2]), equity=Decimal(r[3])) for r in rows]
 
 
 def load_positions(conn: sqlite3.Connection) -> dict[str, Position]:

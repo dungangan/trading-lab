@@ -159,3 +159,11 @@ Spec is considered frozen for M1 once the owner starts implementation. Changes a
 - Protective stop is evaluated on the entry fill day too. The entry fills at the open and the stop is 8% below it, so on that day only the intraday low can trigger it, never a gap (DECIDED by owner).
 - Stop vs exit_long on the same day: no priority rule; events are processed in time order. Per trading day: (1) pending orders fill at the open, (2) stops are checked for positions still open, (3) signals at the close are decided. A stop that fires intraday makes a same-day exit_long a no-op ("no open position"); a pending exit_long fills at the open before any stop. A position is never sold twice (DECIDED).
 - Stop fills pay the same slippage as any other fill (0.05% per side, configurable), including gap fills at the open. Without it, stop exits would look cheaper than normal exits and flatter results (DECIDED).
+
+### 2026-10-01 (M2)
+
+- yfinance adjusted history is re-scaled retroactively on every new dividend/split, so a live download is not reproducible. Prices are fetched once (`fetch-prices`) and frozen to CSV; replays always read the frozen file (DECIDED).
+- Downloaded rows with missing or non-positive prices are dropped; rows where adjustment rounding puts open/close outside high/low get high/low widened. Both are counted and printed, never silent. Prices are rounded to 4 decimals (DECIDED).
+- `orders` gains `origin` (`signal` | `stop`); stop exits have no decision, so `decision_id` is NULL for them (schema change, DECIDED).
+- Equity snapshots are end-of-day, one per trading day, positions marked at their last close on or before that day (DECIDED).
+- Protective stop prices are rounded DOWN to a whole cent (the US stock tick), so a stop is never tighter than 8% (DECIDED by owner).

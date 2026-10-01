@@ -87,9 +87,16 @@ def max_affordable_qty(cash: Decimal, price: Decimal, commission_rate: Decimal) 
     return int((cash / (price * (1 + commission_rate))).to_integral_value(rounding=ROUND_FLOOR))
 
 
+CENT = Decimal("0.01")
+
+
 def protective_stop_price(fill_price: Decimal, stop_pct: Decimal) -> Decimal:
-    """Stop sits `stop_pct` below the (effective) entry fill price."""
-    return fill_price * (1 - stop_pct)
+    """Stop sits `stop_pct` below the (effective) entry fill price, on a whole cent.
+
+    Real stop orders are placed on the price tick (one cent for US stocks).
+    Rounding DOWN keeps the stop at least `stop_pct` away, never tighter.
+    """
+    return (fill_price * (1 - stop_pct)).quantize(CENT, rounding=ROUND_FLOOR)
 
 
 def stop_fill_price(bar_open: Decimal, bar_low: Decimal, stop: Decimal) -> Decimal | None:

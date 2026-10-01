@@ -27,7 +27,7 @@ def test_buy_fills_at_next_open_not_alert_close(day, prices_factory):
     assert fill.commission == fill.qty * fill.fill_price * D("0.0005")
     # floor(2000 / 110.055) = 18
     assert fill.qty == 18
-    assert res.positions["SPY"].stop_price == fill.fill_price * D("0.92")
+    assert res.positions["SPY"].stop_price == D("101.25")  # 110.055 * 0.92 = 101.2506, down to the cent
 
 
 def test_no_next_bar_leaves_order_pending(day, prices_factory):

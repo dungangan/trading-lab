@@ -105,7 +105,16 @@ def test_affordable_qty_accounts_for_commission():
 # --- protective stop (8% below fill) -------------------------------------------------
 
 def test_protective_stop_is_8pct_below_fill():
-    assert risk.protective_stop_price(D("100"), D("0.08")) == D("92")
+    assert risk.protective_stop_price(D("100"), D("0.08")) == D("92.00")
+
+
+@pytest.mark.parametrize("fill,stop", [
+    ("110.055", "101.25"),  # 101.2506 -> 101.25
+    ("100.05", "92.04"),    # 92.046 -> 92.04: rounded DOWN, not to nearest
+    ("135.4429", "124.60"), # 124.6074... (the real NVDA fill from the M2 demo)
+])
+def test_protective_stop_rounds_down_to_cent(fill, stop):
+    assert risk.protective_stop_price(D(fill), D("0.08")) == D(stop)
 
 
 def test_stop_not_triggered_when_low_above_stop():
