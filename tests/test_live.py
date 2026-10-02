@@ -8,7 +8,7 @@ import pandas as pd
 from conftest import flat_bars, random_bars, sig
 
 from trading_lab import storage
-from trading_lab.daily import last_closed_session, run_live
+from trading_lab.live import last_closed_session, run_live
 from trading_lab.engine import equity_from_log, rebuild_from_fills, run
 from trading_lab.models import Bar, CorporateAction
 from trading_lab.sources import InMemoryPriceSource, ListSignalSource

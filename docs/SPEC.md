@@ -18,12 +18,12 @@ This is a learning/infrastructure project, NOT an attempt to find trading edge. 
 - No attempt to automate TradingView's own Paper Trading account (no public API; browser automation is fragile and ToS-risky).
 - No web dashboard. CLI + daily text/Telegram/e-mail report is enough.
 - No EVE Online code yet, but the core must not block it (see section 8).
-- No shorting, no leverage, no options, no intraday.
+- No shorting, no leverage, no options. Intraday only in the paper `orb_intraday` portfolio (changed 2026-10-02, see 12).
 
 ## 3. Instruments and timeframe
 
 - 5 liquid US symbols (PROPOSED): SPY, QQQ, AAPL, MSFT, NVDA.
-- Timeframe (PROPOSED): daily bars only. Alert fires on daily bar close.
+- Timeframe (PROPOSED): daily bars only. Alert fires on daily bar close. Exception: `orb_intraday` uses 5-minute bars (section 12, 2026-10-02).
 - Account currency (PROPOSED): USD, no FX modelling, to avoid a hidden complexity source. Start capital 10,000 USD.
 
 ## 4. Signal source
@@ -135,9 +135,12 @@ Python 3.12, FastAPI (webhook), pydantic, sqlite3, pytest, uv for env management
 
 ## 11. Milestones
 
+Status 2026-10-02: M1, M2, M3 and live paper DONE; M4 next.
+
 - M1: core engine + risk functions + SQLite + CSV replay of signals + tests. No network, no TradingView.
 - M2: yfinance PriceSource, next-open fills, stop handling, daily equity snapshots.
 - M3: Python SignalSource (SMA rule on daily bars) + idempotent daily job; backtest of the same rule on 10+ years for sanity comparison.
+- Live paper (inserted before M4 on 2026-10-02, owner's decision): nightly append-only run of four daily portfolios plus the intraday `orb_intraday` portfolio. DONE.
 - M4: daily e-mail report (plain text first; SMTP or a transactional e-mail API; credentials via environment variables, never in the repo).
 - M5 (optional, needs paid TradingView plan + 2FA): FastAPI webhook SignalSource with validation, secret, idempotency, tunnel; Pine strategy; compare with M3 signals.
 - M6 (later): narrow LLM layer (news summary, "why this setup is good/bad"), evaluated against the no-AI baseline.
@@ -192,3 +195,10 @@ Spec is considered frozen for M1 once the owner starts implementation. Changes a
 - Size: risk 1% of start-of-day equity per trade (owner's notes: risk 1-2%), capped by section 6 (20% per position, 80% total, 4 open, 3 new entries a day), whole shares, cash never negative. Costs as section 7.
 - Runs as an end-of-day bar-by-bar replay of the frozen 5-minute session, from the same nightly task; decisions at bar t read bars up to t only (tested by cutting the session at every bar). Equivalent to a live 5-minute poller without the computer being on during the session. Yahoo keeps ~60 days of 5-minute bars, so nightly gaps up to that are caught up.
 - 42-session check (2026-08-04 .. 2026-10-01) with these rules: 15 trades. Too short to say anything about the rule; it only shows the pipeline works.
+
+### 2026-10-02 (cleanup before M4, no behaviour change)
+
+- Sections 2, 3 and 11 updated to match the decisions above, so the top of the spec no longer contradicts the log.
+- The live job module is renamed `daily.py` -> `live.py` (it runs all five portfolios, not only daily ones).
+- ORB uses the same section 6 code as the daily engine: `OrbConfig.limits` is a `RiskConfig`, and the checks call `risk.check_max_open_positions`, `risk.check_daily_entries`, `risk.size_position`, `risk.max_affordable_qty` and `risk.stop_fill_price`. ORB keeps its own small session loop (5-minute bars, entries and exits inside one session, flat by the close), which does not fit the daily engine's day loop. Checked: identical trades and equity to the previous ORB code on 300 random sessions (865 trades).
+- README added: layout, the five portfolios, the nightly flow and the roadmap.

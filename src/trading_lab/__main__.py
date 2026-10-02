@@ -87,7 +87,7 @@ def _backtest(args: argparse.Namespace) -> int:
 
 
 def _live(args: argparse.Namespace) -> int:
-    from .daily import run_live
+    from .live import run_live
 
     r = run_live(Path(args.data_dir), datetime.now(timezone.utc),
                  paper_start=_day(args.paper_start), symbols=args.symbols)

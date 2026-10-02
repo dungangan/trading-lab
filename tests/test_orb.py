@@ -99,7 +99,7 @@ def test_max_three_entries_a_day_and_cash_never_negative():
     day_bars = {s: bars(s, [OPEN_BAR, (103.5, 104.6, 103.4, 104.5)] + flat_tail(104.7, 76)) for s in syms}
     r = simulate_day(DAY, day_bars, {s: CTX for s in syms}, D("10000"))
     assert len(r.trades) == 3
-    assert "max 3 entries" in next(n.reason for n in r.notes if n.symbol == "D")
+    assert "new entries today 3 >= max 3" in next(n.reason for n in r.notes if n.symbol == "D")
     assert r.end_equity > 0
 
 

@@ -38,7 +38,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from decimal import ROUND_FLOOR, Decimal
 
-from .models import Bar, FeeModel
+from . import risk
+from .models import Bar, FeeModel, RiskConfig
 from .indicators import atr, sma
 
 ENTRY_FROM, ENTRY_UNTIL = time(9, 35), time(11, 30)
@@ -65,10 +66,10 @@ class OrbConfig:
     max_range_atr: Decimal = Decimal("0.5")
     risk_pct: Decimal = Decimal("0.01")
     target_r: Decimal = Decimal("2")
-    max_position_pct: Decimal = Decimal("0.20")
-    max_exposure_pct: Decimal = Decimal("0.80")
-    max_open_positions: int = 4
-    max_new_entries_per_day: int = 3
+    # The section 6 limits, from the same config class and checked by the same
+    # functions in risk.py as the daily portfolios. Only the stop fields of
+    # RiskConfig are unused here: the ORB stop is the opening range low.
+    limits: RiskConfig = RiskConfig()
     fees: FeeModel = FeeModel()
 
 
@@ -144,7 +145,7 @@ def _floor(x: Decimal) -> int:
 def simulate_day(day: date, bars: dict[str, list[IBar]], ctx: dict[str, DayContext],
                  equity: Decimal, cfg: OrbConfig = OrbConfig()) -> OrbDay:
     """One session, bar by bar, for all symbols. Starts and ends flat."""
-    fees = cfg.fees
+    fees, lim = cfg.fees, cfg.limits
     result = OrbDay(day, equity, equity)
     cash = equity
     # --- candidates after the first bar -----------------------------------------
@@ -205,19 +206,20 @@ def simulate_day(day: date, bars: dict[str, list[IBar]], ctx: dict[str, DayConte
             raw = b.open
             price = raw * (1 + fees.slippage_rate)
             note = None
+            positions_ok, positions_why = risk.check_max_open_positions(len(open_pos), lim.max_open_positions)
+            entries_ok, entries_why = risk.check_daily_entries(entries, lim.max_new_entries_per_day)
             if raw <= lo:
                 note = "next open at or below the opening range low"
-            elif len(open_pos) >= cfg.max_open_positions:
-                note = f"max {cfg.max_open_positions} open positions"
-            elif entries >= cfg.max_new_entries_per_day:
-                note = f"max {cfg.max_new_entries_per_day} entries a day"
+            elif not positions_ok:
+                note = positions_why
+            elif not entries_ok:
+                note = entries_why
             else:
                 exposure = sum(p["qty"] * by_ts[s][ts].open if ts in by_ts[s] else p["qty"] * p["raw"]
                                for s, p in open_pos.items())
-                risk_qty = _floor(cfg.risk_pct * equity / (price - lo))
-                cap_qty = _floor(min(cfg.max_position_pct * equity,
-                                     max(Decimal("0"), cfg.max_exposure_pct * equity - exposure)) / price)
-                cash_qty = _floor(cash / (price * (1 + fees.commission_rate)))
+                risk_qty = _floor(cfg.risk_pct * equity / (price - lo))  # 1% of equity at risk
+                cap_qty = risk.size_position(equity, exposure, price, lim.max_position_pct, lim.max_exposure_pct)
+                cash_qty = risk.max_affordable_qty(cash, price, fees.commission_rate)
                 qty = min(risk_qty, cap_qty, cash_qty)
                 if qty <= 0:
                     note = "size rounds to 0 shares"
@@ -236,8 +238,9 @@ def simulate_day(day: date, bars: dict[str, list[IBar]], ctx: dict[str, DayConte
             if b is None:
                 continue
             p = open_pos[sym]
-            if b.low <= p["stop"]:
-                sell(sym, b, min(b.open, p["stop"]), "stop")
+            stop_raw = risk.stop_fill_price(b.open, b.low, p["stop"])  # same gap rule as the daily engine
+            if stop_raw is not None:
+                sell(sym, b, stop_raw, "stop")
             elif b.high >= p["target"]:
                 sell(sym, b, max(b.open, p["target"]), "target")
         # 3. signals on this bar's close -> pending for the next bar

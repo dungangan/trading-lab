@@ -1,7 +1,7 @@
 [project]
 name = "trading-lab"
 version = "0.1.0"
-description = "AI Trading Lab v0: deterministic paper-trading core (M1)"
+description = "AI Trading Lab v0: deterministic paper-trading lab (rules, backtests, live paper portfolios)"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "pydantic>=2.7",
