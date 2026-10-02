@@ -18,7 +18,8 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 
 from . import storage
@@ -99,6 +100,45 @@ def _live(args: argparse.Namespace) -> int:
         pending = [f"{o.side} {o.symbol}" for o in res.orders if o.status == "pending"]
         print(f"  {p.key:16} equity {equity:10.2f}  new signals {p.new_signals}  "
               f"positions: {pos or 'none'}  pending: {', '.join(pending) or 'none'}")
+
+    from .orb_live import run_orb_live
+    try:  # the intraday portfolio must never break the daily ones
+        days, added, missing = run_orb_live(Path(args.data_dir), r.as_of, start=_day(args.paper_start))
+    except Exception as e:  # noqa: BLE001 - report and carry on
+        print(f"  orb_intraday     FAILED: {e!r}")
+        return 1
+    equity = days[-1].end_equity if days else Decimal("10000")
+    today = [d for d in days if d.day in added]
+    print(f"  orb_intraday     equity {equity:10.2f}  new sessions {len(added)}  "
+          f"trades in them {sum(len(d.trades) for d in today)}"
+          + (f"  no data: {', '.join(missing)}" if missing else ""))
+    return 0
+
+
+def _orb_backtest(args: argparse.Namespace) -> int:
+    from .orb_live import UNIVERSE, YAHOO_5M_DAYS, load
+    from .orb import run_orb
+
+    end = date.fromisoformat(args.end)
+    bars_by_day, ctx_by_day, missing = load(UNIVERSE, end - timedelta(days=YAHOO_5M_DAYS), end)
+    sessions = sorted(d for d in bars_by_day if d in ctx_by_day)
+    days = run_orb(sessions, bars_by_day, ctx_by_day)
+    trades = [t for d in days for t in d.trades]
+    eq = [Decimal("10000")] + [d.end_equity for d in days]
+    peak, dd = eq[0], Decimal("0")
+    for e in eq:
+        peak = max(peak, e)
+        dd = max(dd, 1 - e / peak)
+    wins = [t for t in trades if t.pnl > 0]
+    print(f"sessions {len(sessions)} ({sessions[0]} .. {sessions[-1]}), universe {len(UNIVERSE) - len(missing)}"
+          + (f", no data: {', '.join(missing)}" if missing else ""))
+    print(f"trades {len(trades)}, win rate {len(wins) / max(len(trades), 1):.0%}, "
+          f"exits: " + ", ".join(f"{k} {sum(t.exit_reason == k for t in trades)}" for k in ("target", "stop", "close")))
+    print(f"equity {eq[-1]:.2f} ({eq[-1] / eq[0] - 1:+.2%}), max drawdown {dd:.2%}, "
+          f"costs {sum(t.commission + t.slippage for t in trades):.2f}")
+    for t in trades[-args.show:]:
+        print(f"  {t.day} {t.symbol:5} {t.entry_ts:%H:%M} {t.entry_price:9.4f} x{t.qty:<4} -> "
+              f"{t.exit_ts:%H:%M} {t.exit_reason:6} {t.exit_price:9.4f}  pnl {t.pnl:+8.2f}")
     return 0
 
 
@@ -141,6 +181,11 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--start", required=True)
     b.add_argument("--end", required=True)
     b.set_defaults(func=_backtest)
+
+    o = sub.add_parser("orb-backtest", help="intraday ORB over Yahoo's last ~60 days of 5-minute bars")
+    o.add_argument("--end", required=True)
+    o.add_argument("--show", type=int, default=15, help="print the last N trades")
+    o.set_defaults(func=_orb_backtest)
 
     d = sub.add_parser("live", help="idempotent daily run of all live paper portfolios")
     d.add_argument("--paper-start", help="first run only")
