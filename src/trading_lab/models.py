@@ -171,6 +171,30 @@ class FillRecord(BaseModel):
     stop_price: Decimal | None = None  # BUY only: the protective stop set at entry
 
 
+class CorporateAction(BaseModel):
+    """A split or cash dividend effective at the start of `date` (the ex-date).
+
+    Only used with UNADJUSTED price ledgers (live paper trading). Backtests run
+    on split/dividend-adjusted prices, where these are already in the prices.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    symbol: str
+    date: date
+    kind: Literal["split", "dividend"]
+    value: Decimal = Field(gt=0)  # split: new shares per old share; dividend: cash per share
+
+
+class AppliedAction(BaseModel):
+    """Audit record of a corporate action applied to a held position."""
+
+    action: CorporateAction
+    qty_before: int
+    qty_after: int
+    cash: Decimal  # dividend cash credited (0 for splits)
+
+
 class EquitySnapshot(BaseModel):
     """End-of-day valuation: open positions marked at their last close on or before `date`."""
 

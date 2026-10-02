@@ -10,8 +10,9 @@
     # backtest all strategies vs buy & hold (indicators warm up on bars before --start)
     uv run python -m trading_lab backtest --prices prices.csv --start 2006-01-03 --end 2026-09-30
 
-    # idempotent daily paper run (after 18:00 New York time for today's bar)
-    uv run python -m trading_lab daily --strategy sma50_200 --paper-start 2026-10-01
+    # live paper portfolios, once per day after 18:00 New York time
+    uv run python -m trading_lab live --paper-start 2026-10-02   # first run
+    uv run python -m trading_lab live                            # every day after
 """
 
 from __future__ import annotations
@@ -84,16 +85,20 @@ def _backtest(args: argparse.Namespace) -> int:
     return 0
 
 
-def _daily(args: argparse.Namespace) -> int:
-    from .daily import run_daily
+def _live(args: argparse.Namespace) -> int:
+    from .daily import run_live
 
-    r = run_daily(args.strategy, date.fromisoformat(args.paper_start), Path(args.data_dir),
-                  datetime.now(timezone.utc), args.symbols, refresh=args.refresh)
-    print(f"as of {r.as_of}: prices {'fetched' if r.fetched else 'reused'} ({r.prices_file})")
-    print(f"signals: {r.signals_file}   run: {r.db_file}")
-    print(f"cash {r.result.cash:.2f}, open positions: {sorted(r.result.positions) or 'none'}")
-    if r.result.snapshots:
-        print(f"equity {r.result.snapshots[-1].equity:.2f}")
+    r = run_live(Path(args.data_dir), datetime.now(timezone.utc),
+                 paper_start=_day(args.paper_start), symbols=args.symbols)
+    print(f"as of {r.as_of} (previous run: {r.previous_as_of or 'none'}): "
+          f"{r.new_bars} new bars, {r.new_actions} new splits/dividends")
+    for p in r.portfolios:
+        res = p.result
+        equity = res.snapshots[-1].equity if res.snapshots else res.cash
+        pos = ", ".join(f"{s} {q.qty} (stop {q.stop_price})" for s, q in sorted(res.positions.items()))
+        pending = [f"{o.side} {o.symbol}" for o in res.orders if o.status == "pending"]
+        print(f"  {p.key:16} equity {equity:10.2f}  new signals {p.new_signals}  "
+              f"positions: {pos or 'none'}  pending: {', '.join(pending) or 'none'}")
     return 0
 
 
@@ -118,7 +123,8 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--out", required=True)
     f.set_defaults(func=_fetch_prices)
 
-    strategies = ["sma50_200", "sma50_100_atr", "donchian100_atr"]
+    from .rules import STRATEGIES
+    strategies = list(STRATEGIES)
 
     s = sub.add_parser("signals", help="write a strategy's signals over a price CSV")
     s.add_argument("--prices", required=True)
@@ -136,13 +142,11 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--end", required=True)
     b.set_defaults(func=_backtest)
 
-    d = sub.add_parser("daily", help="idempotent daily paper-trading run")
-    d.add_argument("--strategy", choices=strategies, default="sma50_200")
-    d.add_argument("--paper-start", required=True)
+    d = sub.add_parser("live", help="idempotent daily run of all live paper portfolios")
+    d.add_argument("--paper-start", help="first run only")
     d.add_argument("--data-dir", default="data")
-    d.add_argument("--symbols", nargs="+", default=DEFAULT_SYMBOLS)
-    d.add_argument("--refresh", action="store_true", help="re-download even if today's prices exist")
-    d.set_defaults(func=_daily)
+    d.add_argument("--symbols", nargs="+", default=DEFAULT_SYMBOLS, help="first run only")
+    d.set_defaults(func=_live)
 
     args = p.parse_args(argv)
     return args.func(args)

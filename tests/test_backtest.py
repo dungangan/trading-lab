@@ -1,15 +1,12 @@
 """ATR stops in the engine, backtest metrics, benchmarks and the daily job (M3)."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from decimal import Decimal as D
 
-import pandas as pd
 import pytest
 from conftest import START, flat_bars, random_bars, sig
 
-from trading_lab import storage
 from trading_lab.backtest import format_report, run_backtest
-from trading_lab.daily import last_closed_session, run_daily
 from trading_lab.engine import equity_from_log, rebuild_from_fills, run
 from trading_lab.metrics import buy_and_hold, curve_stats
 from trading_lab.models import EngineConfig, RiskConfig
@@ -96,54 +93,3 @@ def test_backtest_signals_use_warmup_but_trade_only_in_window():
     res = run_backtest(STRATEGIES["sma50_200"], prices, start, START + timedelta(days=1199))
     first = min(a.signal.bar_time for a in res.engine.alerts)
     assert first >= start  # SMA200 warmed up on the 300 earlier bars, nothing traded there
-
-
-# --- daily job -------------------------------------------------------------------------
-
-def _ny(y, m, d, hh, mm):
-    from zoneinfo import ZoneInfo
-    return datetime(y, m, d, hh, mm, tzinfo=ZoneInfo("America/New_York")).astimezone(timezone.utc)
-
-
-def test_last_closed_session_never_uses_a_partial_bar():
-    assert last_closed_session(_ny(2026, 10, 1, 15, 59)) == date(2026, 9, 30)
-    assert last_closed_session(_ny(2026, 10, 1, 17, 59)) == date(2026, 9, 30)
-    assert last_closed_session(_ny(2026, 10, 1, 18, 0)) == date(2026, 10, 1)
-
-
-class FakeYahoo:
-    """Serves random-walk bars as yfinance-shaped frames, INCLUDING a partial bar for
-    'today', and counts downloads."""
-
-    def __init__(self, last_day: date):
-        self.calls = 0
-        self.bars = {s: [b for b in random_bars(s, 700, seed=200 + i, start=last_day - timedelta(days=699))]
-                     for i, s in enumerate(["SPY", "QQQ"])}
-
-    def __call__(self, symbol, start, end):
-        self.calls += 1
-        rows = [b for b in self.bars[symbol] if start <= b.date <= end + timedelta(days=1)]
-        idx = pd.DatetimeIndex([pd.Timestamp(b.date, tz="America/New_York") for b in rows])
-        return pd.DataFrame({"Open": [float(b.open) for b in rows], "High": [float(b.high) for b in rows],
-                             "Low": [float(b.low) for b in rows], "Close": [float(b.close) for b in rows]},
-                            index=idx)
-
-
-def test_daily_job_is_idempotent_and_drops_todays_partial_bar(tmp_path):
-    today = date(2026, 10, 1)
-    fake = FakeYahoo(last_day=today)  # has a bar dated today
-    now = _ny(2026, 10, 1, 11, 0)  # market still open
-    paper_start = today - timedelta(days=200)
-
-    r1 = run_daily("sma50_200", paper_start, tmp_path, now, ["SPY", "QQQ"], fetch=fake)
-    assert r1.as_of == date(2026, 9, 30) and r1.fetched
-    assert "2026-10-01" not in r1.prices_file.read_text()  # partial bar never stored
-
-    r2 = run_daily("sma50_200", paper_start, tmp_path, now, ["SPY", "QQQ"], fetch=fake)
-    assert not r2.fetched and fake.calls == 2  # second run reused the frozen prices (2 symbols, 1 fetch)
-    assert r2.result == r1.result
-    assert r2.signals_file.read_bytes() == r1.signals_file.read_bytes()
-    conn = storage.connect(r2.db_file)
-    assert storage.load_fills(conn) == r1.result.fills
-    assert conn.execute("SELECT COUNT(*) FROM alerts").fetchone()[0] == len(r1.result.alerts)
-    conn.close()

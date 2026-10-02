@@ -69,6 +69,15 @@ CREATE TABLE IF NOT EXISTS positions (
     stop_price TEXT NOT NULL,
     opened_at  TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS corporate_actions (
+    symbol      TEXT NOT NULL,
+    date        TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('split','dividend')),
+    value       TEXT NOT NULL,
+    qty_before  INTEGER NOT NULL,
+    qty_after   INTEGER NOT NULL,
+    cash        TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS equity_snapshots (
     date            TEXT PRIMARY KEY,
     cash            TEXT NOT NULL,
@@ -114,6 +123,10 @@ def save_result(conn: sqlite3.Connection, result: EngineResult, received_at: str
             "INSERT INTO equity_snapshots VALUES (?,?,?,?)",
             [(s.date.isoformat(), str(s.cash), str(s.positions_value), str(s.equity))
              for s in result.snapshots])
+        conn.executemany(
+            "INSERT INTO corporate_actions VALUES (?,?,?,?,?,?,?)",
+            [(x.action.symbol, x.action.date.isoformat(), x.action.kind, str(x.action.value),
+              x.qty_before, x.qty_after, str(x.cash)) for x in result.applied_actions])
         conn.execute("DELETE FROM positions")
         conn.executemany(
             "INSERT INTO positions VALUES (?,?,?,?,?)",

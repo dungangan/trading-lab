@@ -22,13 +22,15 @@ import json
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal
 
 from pydantic import ValidationError
 
 from . import risk
 from .models import (
     AlertRecord,
+    AppliedAction,
+    CorporateAction,
     DecisionRecord,
     EngineConfig,
     EquitySnapshot,
@@ -47,6 +49,7 @@ class EngineResult:
     orders: list[OrderRecord] = field(default_factory=list)
     fills: list[FillRecord] = field(default_factory=list)
     snapshots: list[EquitySnapshot] = field(default_factory=list)
+    applied_actions: list[AppliedAction] = field(default_factory=list)
     cash: Decimal = Decimal("0")
     positions: dict[str, Position] = field(default_factory=dict)
 
@@ -228,6 +231,24 @@ class _Engine:
             qty=order.qty, fill_date=day, raw_price=raw, fill_price=price, commission=commission,
             slippage=order.qty * abs(price - raw), stop_price=stop_price))
 
+    # --- step 0: corporate actions before the open ------------------------------
+
+    def apply_actions(self, actions: list[CorporateAction]) -> None:
+        """Splits and cash dividends on held positions, effective before the open of
+        their ex-date. Only meaningful on unadjusted (live) price ledgers."""
+        for a in actions:
+            pos = self.res.positions.get(a.symbol)
+            if pos is None:
+                continue
+            new_pos, cash = _apply_action(pos, a, self.cfg.risk.stop_tick)
+            self.res.positions[a.symbol] = new_pos
+            self.res.cash += cash
+            if a.kind == "split":  # a pending exit must sell the new share count
+                for o in self._pending(a.symbol, "SELL"):
+                    self._set_order(o, qty=new_pos.qty)
+            self.res.applied_actions.append(
+                AppliedAction(action=a, qty_before=pos.qty, qty_after=new_pos.qty, cash=cash))
+
     # --- step 2: protective stops during the day ---------------------------------
 
     def check_stops(self, day: date) -> None:
@@ -286,9 +307,12 @@ class _Engine:
             self._order(d, sym, "SELL", day, qty=pos.qty)
 
 
-def run(raw_alerts: Iterable[RawAlert], prices: PriceSource, config: EngineConfig | None = None
-        ) -> EngineResult:
+def run(raw_alerts: Iterable[RawAlert], prices: PriceSource, config: EngineConfig | None = None,
+        actions: Iterable[CorporateAction] = ()) -> EngineResult:
     eng = _Engine(prices, config or EngineConfig())
+    actions_by_day: dict[date, list[CorporateAction]] = {}
+    for a in sorted(actions, key=lambda a: (a.date, a.symbol, a.kind)):
+        actions_by_day.setdefault(a.date, []).append(a)
     eng.res.alerts = ingest(raw_alerts)
 
     by_day: dict[date, list[AlertRecord]] = {}
@@ -297,7 +321,8 @@ def run(raw_alerts: Iterable[RawAlert], prices: PriceSource, config: EngineConfi
             by_day.setdefault(a.signal.bar_time, []).append(a)
 
     trading_days = set(prices.trading_days())
-    for day in sorted(trading_days | set(by_day)):
+    for day in sorted(trading_days | set(by_day) | set(actions_by_day)):
+        eng.apply_actions(actions_by_day.get(day, []))
         eng.fill_pending(day)
         eng.check_stops(day)
         for alert in by_day.get(day, []):
@@ -318,30 +343,59 @@ def _positions_value(positions: dict[str, Position], prices: PriceSource, day: d
 
 
 def equity_from_log(fills: Iterable[FillRecord], prices: PriceSource, day: date,
-                    config: EngineConfig | None = None) -> EquitySnapshot:
-    """Recompute end-of-day equity on `day` from the fill log and prices alone (spec 9, item 5)."""
-    cash, positions = rebuild_from_fills([f for f in fills if f.fill_date <= day], config)
+                    config: EngineConfig | None = None,
+                    actions: Iterable[CorporateAction] = ()) -> EquitySnapshot:
+    """Recompute end-of-day equity on `day` from the logs and prices alone (spec 9, item 5)."""
+    cash, positions = rebuild_from_fills([f for f in fills if f.fill_date <= day], config,
+                                         [a for a in actions if a.date <= day])
     value = _positions_value(positions, prices, day)
     return EquitySnapshot(date=day, cash=cash, positions_value=value, equity=cash + value)
 
 
-def rebuild_from_fills(fills: Iterable[FillRecord], config: EngineConfig | None = None
-                       ) -> tuple[Decimal, dict[str, Position]]:
-    """Recompute cash and positions from the fill log alone (spec 7: replay reproduces state)."""
+def _apply_action(pos: Position, a: CorporateAction, tick: Decimal = risk.CENT
+                  ) -> tuple[Position, Decimal]:
+    """New position and cash credited for one corporate action on a held position.
+
+    Split: shares x ratio, prices / ratio (stop rounded down to the tick). A
+    fractional share left by an odd ratio (e.g. 3:2 on 5 shares) is dropped; a
+    broker would pay it as cash in lieu, which is not modelled.
+    Dividend: shares x cash per share, shares unchanged.
+    """
+    if a.kind == "dividend":
+        return pos, pos.qty * a.value
+    qty = int((pos.qty * a.value).to_integral_value(rounding=ROUND_FLOOR))
+    return pos.model_copy(update={
+        "qty": qty, "avg_price": pos.avg_price / a.value,
+        "stop_price": (pos.stop_price / a.value).quantize(tick, rounding=ROUND_FLOOR),
+    }), Decimal("0")
+
+
+def rebuild_from_fills(fills: Iterable[FillRecord], config: EngineConfig | None = None,
+                       actions: Iterable[CorporateAction] = ()) -> tuple[Decimal, dict[str, Position]]:
+    """Recompute cash and positions from the fill log (and the corporate-action log,
+    for live ledgers) alone (spec 7: replay reproduces state).
+
+    Actions take effect before the open of their date, so they come before that
+    day's fills."""
     cfg = config or EngineConfig()
     cash = cfg.start_cash
     positions: dict[str, Position] = {}
-    for f in sorted(fills, key=lambda f: f.id):
-        if f.side == "BUY":
-            cash -= f.qty * f.fill_price + f.commission
-            positions[f.symbol] = Position(
-                symbol=f.symbol, qty=f.qty, avg_price=f.fill_price, stop_price=f.stop_price,
-                opened_at=f.fill_date)
+    events = [((a.date, 0, 0), a) for a in actions] + [((f.fill_date, 1, f.id), f) for f in fills]
+    for _, e in sorted(events, key=lambda x: x[0]):
+        if isinstance(e, CorporateAction):
+            if e.symbol in positions:
+                positions[e.symbol], credit = _apply_action(positions[e.symbol], e, cfg.risk.stop_tick)
+                cash += credit
+        elif e.side == "BUY":
+            cash -= e.qty * e.fill_price + e.commission
+            positions[e.symbol] = Position(
+                symbol=e.symbol, qty=e.qty, avg_price=e.fill_price, stop_price=e.stop_price,
+                opened_at=e.fill_date)
         else:
-            cash += f.qty * f.fill_price - f.commission
-            pos = positions[f.symbol]
-            if f.qty == pos.qty:
-                del positions[f.symbol]
+            cash += e.qty * e.fill_price - e.commission
+            pos = positions[e.symbol]
+            if e.qty == pos.qty:
+                del positions[e.symbol]
             else:
-                positions[f.symbol] = pos.model_copy(update={"qty": pos.qty - f.qty})
+                positions[e.symbol] = pos.model_copy(update={"qty": pos.qty - e.qty})
     return cash, positions

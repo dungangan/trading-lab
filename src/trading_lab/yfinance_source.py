@@ -15,7 +15,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
-from .models import Bar
+from .models import Bar, CorporateAction
 from .sources import InMemoryPriceSource
 
 PRICE_QUANTUM = Decimal("0.0001")
@@ -33,7 +33,7 @@ def yahoo_history(symbol: str, start: date, end: date) -> Any:
         end=(end + timedelta(days=1)).isoformat(),  # yfinance's end is exclusive
         interval="1d",
         auto_adjust=True,  # OHLC adjusted for splits and dividends
-        actions=False,
+        actions=True,  # plus Dividends / Stock Splits columns, used by the live ledger
     )
 
 
@@ -51,12 +51,18 @@ class YFinancePriceSource(InMemoryPriceSource):
         # Data-quality notes, so nothing is fixed silently.
         self.dropped: list[tuple[str, date]] = []   # rows with missing / non-positive prices
         self.repaired: list[tuple[str, date]] = []  # high/low widened to contain open/close
+        self.actions: list[CorporateAction] = []  # splits and dividends, by ex-date
         for sym in symbols:
             df = fetch(sym, start, end)
             if df is None or len(df) == 0:
                 raise ValueError(f"no price data for {sym} between {start} and {end}")
             for ts, row in df.iterrows():
                 day = ts.date()  # exchange-local trading date
+                for col, kind in (("Stock Splits", "split"), ("Dividends", "dividend")):
+                    v = _price(row[col]) if col in row else None
+                    if v is not None:
+                        self.actions.append(CorporateAction(symbol=sym, date=day, kind=kind,
+                                                            value=v.normalize()))
                 o, h, l, c = (_price(row[k]) for k in ("Open", "High", "Low", "Close"))
                 if None in (o, h, l, c):
                     self.dropped.append((sym, day))

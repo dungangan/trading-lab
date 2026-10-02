@@ -182,5 +182,8 @@ STRATEGIES: dict[str, Strategy] = {
         Strategy("sma50_200", SmaCrossWithFilter(50, 200)),
         Strategy("sma50_100_atr", SmaCross(50, 100), stop_atr_multiple=Decimal("4")),
         Strategy("donchian100_atr", DonchianBreakout(100), stop_atr_multiple=Decimal("4")),
+        # Plumbing test, NOT a strategy (spec 12, 2026-10-02): fast enough to trade
+        # every week or two, so every part of the live pipeline runs within days.
+        Strategy("test_sma5_20", SmaCross(5, 20), stop_atr_multiple=Decimal("2")),
     ]
 }
