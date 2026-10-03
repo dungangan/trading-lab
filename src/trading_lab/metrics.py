@@ -111,7 +111,10 @@ def buy_and_hold(prices: InMemoryPriceSource, symbols: Sequence[str], cash: Deci
                  fees: FeeModel = FeeModel()) -> tuple[list[date], list[float], float]:
     """Split `cash` equally, buy whole shares of each symbol at its first open (with
     slippage and commission), hold to the end, mark at each close. Never sold, so
-    there is no exit cost. Adjusted prices mean dividends are reinvested."""
+    there is no exit cost. Adjusted prices mean dividends are reinvested.
+
+    The curve starts with `cash` before the first open, so the first day's move
+    and the entry costs are part of the return."""
     days = prices.trading_days()
     budget = cash / len(symbols)
     left, holdings, costs = cash, {}, Decimal("0")
@@ -123,9 +126,9 @@ def buy_and_hold(prices: InMemoryPriceSource, symbols: Sequence[str], cash: Deci
         left -= qty * price + commission
         costs += commission + qty * (price - first.open)
         holdings[sym] = qty
-    curve = []
+    curve = [float(cash)]
     for d in days:
         value = sum((q * prices.last_bar_on_or_before(s, d).close for s, q in holdings.items()),
                     Decimal("0"))
         curve.append(float(left + value))
-    return days, curve, float(costs)
+    return [days[0], *days], curve, float(costs)

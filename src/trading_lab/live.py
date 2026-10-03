@@ -14,8 +14,13 @@ One run:
   2. Today's download is split- and dividend-ADJUSTED. Indicators and signals
      are computed on it, so a split never looks like a crash.
   3. Only days after the last processed as_of are appended to the ledgers: new
-     price bars (at that moment adjusted == traded prices), new splits and
-     dividends, new signals per portfolio.
+     price bars, new splits and dividends, new signals per portfolio. Bars and
+     signal indicators are first converted back to AS-TRADED prices: when a
+     run catches up several days, the download is already adjusted for a split
+     or dividend inside those days, and the engine applies that action itself.
+     Everything is computed before anything is written; each append skips rows
+     already present and replaces the file atomically, so a crash at any point
+     followed by a rerun neither loses nor duplicates rows.
   4. Each portfolio is replayed from the ledgers. Because ledger rows for past
      days never change, past fills and equity never change either (spec 12,
      2026-10-02). Splits and dividends are applied by the engine instead.
@@ -25,7 +30,9 @@ One run:
 from __future__ import annotations
 
 import csv
+import io
 import json
+import os
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -37,7 +44,7 @@ from .engine import EngineResult, run
 from .models import CorporateAction
 from .rules import STRATEGIES, signal_rows
 from .sources import CsvPriceSource, CsvSignalSource, InMemoryPriceSource, write_signals_csv
-from .yfinance_source import Fetcher, YFinancePriceSource, yahoo_history
+from .yfinance_source import PRICE_QUANTUM, Fetcher, YFinancePriceSource, yahoo_history
 
 NEW_YORK = ZoneInfo("America/New_York")
 SESSION_DONE = time(18, 0)  # well after the 16:00 close, so the daily bar is final
@@ -79,26 +86,85 @@ def _read_actions(path: Path) -> list[CorporateAction]:
                                 kind=r["kind"], value=Decimal(r["value"])) for r in csv.DictReader(f)]
 
 
-def _append_csv(path: Path, header: list[str], rows: list[list]) -> None:
-    new = not path.exists()
-    with path.open("a", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        if new:
-            w.writerow(header)
-        w.writerows(rows)
+def _append_rows(path: Path, header: list[str], rows: list[list], key: int | None) -> int:
+    """Append the rows whose first `key` columns are not in the file yet (key None:
+    the caller already filtered); returns how many. Old content + new rows go to a
+    temp file that replaces the ledger in one atomic rename, so a crash leaves
+    either the old or the new file, never half a row."""
+    old_text = ""
+    if path.exists():
+        with path.open(newline="", encoding="utf-8") as f:  # old rows kept byte for byte
+            old_text = f.read()
+    new = [[str(v) for v in r] for r in rows]
+    if key is not None:
+        seen = {tuple(r[:key]) for r in list(csv.reader(io.StringIO(old_text)))[1:]}
+        new = [r for r in new if tuple(r[:key]) not in seen]
+    out = io.StringIO()
+    w = csv.writer(out)  # same line ending as every earlier ledger write
+    if not old_text:
+        w.writerow(header)
+    w.writerows(new)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(old_text + out.getvalue(), encoding="utf-8", newline="")
+    os.replace(tmp, path)
+    return len(new)
 
 
-def _append_signals(path: Path, rows: list[dict]) -> None:
-    if not path.exists():
-        write_signals_csv(rows, path)
-        return
+def _append_signals(path: Path, rows: list[dict]) -> int:
+    """Signal rows, skipping any (symbol, bar_time, signal) already in the ledger."""
     tmp = path.with_suffix(".new.csv")
     write_signals_csv(rows, tmp)
-    with tmp.open(encoding="utf-8") as f:
-        lines = f.readlines()[1:]  # drop the header
-    with path.open("a", encoding="utf-8", newline="") as f:
-        f.writelines(lines)
+    with tmp.open(newline="", encoding="utf-8") as f:
+        header, *lines = list(csv.reader(f))
     tmp.unlink()
+    cols = [header.index(c) for c in ("symbol", "bar_time", "signal")]
+    seen = set()
+    if path.exists():
+        with path.open(newline="", encoding="utf-8") as f:
+            seen = {tuple(r[c] for c in cols) for r in list(csv.reader(f))[1:]}
+    fresh = [r for r in lines if tuple(r[c] for c in cols) not in seen]
+    return _append_rows(path, header, fresh, key=None)
+
+
+def as_traded_factors(adjusted: InMemoryPriceSource, actions: list[CorporateAction],
+                      after: date) -> dict[str, list[tuple[date, Decimal]]]:
+    """Per symbol, (ex-date, factor) of every split/dividend dated after `after`.
+
+    Yahoo's adjusted price for day d = traded price x the product of the factors
+    of all actions with ex-date > d. A split of ratio r has factor 1/r. A
+    dividend D has factor 1 - D / previous close, where that close is the
+    split-adjusted traded close; it is recovered from the adjusted close by
+    walking the dividends newest first.
+    """
+    out: dict[str, list[tuple[date, Decimal]]] = {}
+    for sym in sorted({a.symbol for a in actions if a.date > after}):
+        later_divs = Decimal("1")
+        factors = []
+        for a in sorted((a for a in actions if a.symbol == sym and a.date > after),
+                        key=lambda a: a.date, reverse=True):
+            if a.kind == "split":
+                factors.append((a.date, 1 / a.value))
+                continue
+            prev = adjusted.last_bar_on_or_before(sym, a.date - timedelta(days=1))
+            if prev is None:
+                continue
+            f = 1 - a.value / (prev.close / later_divs + a.value)
+            factors.append((a.date, f))
+            later_divs *= f
+        out[sym] = factors
+    return out
+
+
+def _factor(factors: dict[str, list[tuple[date, Decimal]]], sym: str, day: date) -> Decimal:
+    f = Decimal("1")
+    for ex, x in factors.get(sym, []):
+        if ex > day:
+            f *= x
+    return f
+
+
+def _traded(v: Decimal, f: Decimal) -> Decimal:
+    return v if f == 1 else (v / f).quantize(PRICE_QUANTUM)
 
 
 # --- the job ------------------------------------------------------------------------
@@ -124,20 +190,39 @@ def run_live(data_dir: Path, now: datetime, fetch: Fetcher = yahoo_history,
         (live / sub).mkdir(parents=True, exist_ok=True)
 
     new_bars = new_actions = 0
-    adjusted: InMemoryPriceSource | None = None
+    new_signals: dict[str, list[dict]] = {}
     if last is None or as_of > last:
+        # 1. compute everything in memory
         dl = YFinancePriceSource(meta["symbols"], start - timedelta(days=LOOKBACK_DAYS), as_of, fetch=fetch)
         adjusted = dl.clipped(end=as_of)  # never a bar after as_of, even if Yahoo sent one
-        adjusted.write_csv(live / "downloads" / f"{as_of}.csv")
         first_new = start if last is None else last + timedelta(days=1)
-
-        bars = [b for b in adjusted.bars() if first_new <= b.date <= as_of]
-        _append_csv(live / "prices.csv", ["symbol", "date", "open", "high", "low", "close"],
-                    [[b.symbol, b.date.isoformat(), b.open, b.high, b.low, b.close] for b in bars])
         acts = [a for a in dl.actions if first_new <= a.date <= as_of]
-        _append_csv(live / "actions.csv", ["symbol", "date", "kind", "value"],
-                    [[a.symbol, a.date.isoformat(), a.kind, a.value] for a in acts])
-        new_bars, new_actions = len(bars), len(acts)
+        factors = as_traded_factors(adjusted, [a for a in dl.actions if a.date <= as_of], first_new)
+        bar_rows = []
+        for b in adjusted.bars():
+            if first_new <= b.date <= as_of:
+                f = _factor(factors, b.symbol, b.date)
+                bar_rows.append([b.symbol, b.date.isoformat(),
+                                 *(_traded(x, f) for x in (b.open, b.high, b.low, b.close))])
+        for key in meta["portfolios"]:
+            rows = signal_rows(STRATEGIES[key].rule, adjusted, start=first_new, end=as_of)
+            for r in rows:  # close and indicators in the units of that day's traded prices
+                f = _factor(factors, r["symbol"], date.fromisoformat(r["bar_time"]))
+                r["close"] = _traded(Decimal(str(r["close"])), f)
+                if r.get("indicators"):
+                    r["indicators"] = {k: _traded(Decimal(str(v)), f) for k, v in r["indicators"].items()}
+            new_signals[key] = rows
+        # 2. write: every append is idempotent and atomic
+        adjusted.write_csv(live / "downloads" / f"{as_of}.csv")
+        new_bars = _append_rows(live / "prices.csv", ["symbol", "date", "open", "high", "low", "close"],
+                                bar_rows, key=2)
+        new_actions = _append_rows(live / "actions.csv", ["symbol", "date", "kind", "value"],
+                                   [[a.symbol, a.date.isoformat(), a.kind, a.value] for a in acts], key=3)
+        for key, rows in new_signals.items():
+            _append_signals(live / key / "signals.csv", rows)
+        # 3. only then the checkpoint
+        meta["last_as_of"] = (max(as_of, last) if last else as_of).isoformat()
+        meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
     ledger = CsvPriceSource(live / "prices.csv")
     actions = _read_actions(live / "actions.csv")
@@ -145,11 +230,8 @@ def run_live(data_dir: Path, now: datetime, fetch: Fetcher = yahoo_history,
     for key in meta["portfolios"]:
         strategy = STRATEGIES[key]
         sig_file = live / key / "signals.csv"
-        rows = []
-        if adjusted is not None:
-            rows = signal_rows(strategy.rule, adjusted, start=first_new, end=as_of)
-            _append_signals(sig_file, rows)
-        elif not sig_file.exists():
+        rows = new_signals.get(key, [])
+        if not sig_file.exists():
             write_signals_csv([], sig_file)
         result = run(CsvSignalSource(sig_file).alerts(), ledger, strategy.engine_config(), actions)
         db = live / key / "run.sqlite"
@@ -158,7 +240,4 @@ def run_live(data_dir: Path, now: datetime, fetch: Fetcher = yahoo_history,
         storage.save_result(conn, result, received_at=as_of.isoformat())
         conn.close()
         runs.append(PortfolioRun(key, len(rows), db, result))
-
-    meta["last_as_of"] = (max(as_of, last) if last else as_of).isoformat()
-    meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return LiveRun(as_of, last, new_bars, new_actions, runs)

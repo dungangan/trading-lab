@@ -91,6 +91,9 @@ class _Engine:
         self.prices = prices
         self.cfg = config
         self.res = EngineResult(cash=config.start_cash)
+        # Pending BUY order id -> product of split ratios since its signal. The entry
+        # signal's ATR is in pre-split price units and must be divided by this.
+        self._split_since_signal: dict[int, Decimal] = {}
 
     # --- valuation (never looks at data from later in the day than "now") -------
 
@@ -143,11 +146,19 @@ class _Engine:
     def fill_pending(self, day: date) -> None:
         due = [o for o in self._pending() if o.created_on < day
                and self.prices.bar(o.symbol, day) is not None]
+        buys_today = 0
         for o in sorted(due, key=lambda o: (o.side != "SELL", o.id)):
             if o.side == "SELL":
                 self._fill_sell(o, day)
-            else:
-                self._fill_buy(o, day)
+                continue
+            # The daily limit is checked again on the fill day: entries delayed by a
+            # missing bar must not add up to more than the limit on one day.
+            ok, why = risk.check_daily_entries(buys_today, self.cfg.risk.max_new_entries_per_day)
+            if not ok:
+                self._set_order(o, status="rejected", qty=0, reject_reason=f"daily_entries on fill day: {why}")
+                continue
+            self._fill_buy(o, day)
+            buys_today += self.res.orders[o.id - 1].status == "filled"
 
     def _fill_buy(self, order: OrderRecord, day: date) -> None:
         r = self.cfg.risk
@@ -200,6 +211,7 @@ class _Engine:
         atr = indicators.get(r.stop_atr_key)
         if atr is None:
             return None
+        atr = atr / self._split_since_signal.get(order.id, Decimal("1"))  # into today's price units
         return risk.atr_stop_price(price, atr, r.stop_atr_multiple, r.stop_tick)
 
     def _fill_sell(self, order: OrderRecord, day: date, raw: Decimal | None = None) -> None:
@@ -237,6 +249,9 @@ class _Engine:
         """Splits and cash dividends on held positions, effective before the open of
         their ex-date. Only meaningful on unadjusted (live) price ledgers."""
         for a in actions:
+            if a.kind == "split":
+                for o in self._pending(a.symbol, "BUY"):
+                    self._split_since_signal[o.id] = self._split_since_signal.get(o.id, Decimal("1")) * a.value
             pos = self.res.positions.get(a.symbol)
             if pos is None:
                 continue

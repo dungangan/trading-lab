@@ -202,3 +202,24 @@ Spec is considered frozen for M1 once the owner starts implementation. Changes a
 - The live job module is renamed `daily.py` -> `live.py` (it runs all five portfolios, not only daily ones).
 - ORB uses the same section 6 code as the daily engine: `OrbConfig.limits` is a `RiskConfig`, and the checks call `risk.check_max_open_positions`, `risk.check_daily_entries`, `risk.size_position`, `risk.max_affordable_qty` and `risk.stop_fill_price`. ORB keeps its own small session loop (5-minute bars, entries and exits inside one session, flat by the close), which does not fit the daily engine's day loop. Checked: identical trades and equity to the previous ORB code on 300 random sessions (865 trades).
 - README added: layout, the five portfolios, the nightly flow and the roadmap.
+
+### 2026-10-03 (external review: nine defects fixed)
+
+An outside review (ChatGPT, given the full source bundle) reported nine defects, each with a failing test; all reproduced and are fixed. The tests are kept in `tests/test_audit_regressions.py`. Last night's live results are unchanged by the fixes (checked by replaying the live ledgers).
+
+- Live catch-up (a run covering several days): the download is adjusted for splits/dividends inside those days, and the engine applies them again. Ledger bars and signal indicators are now converted back to as-traded prices before they are written (DECIDED; this is what "prices as traded" in the 2026-10-02 entry meant).
+- Live crash safety: the job computes everything first, then appends. Each append skips rows already in the ledger and swaps the file in atomically. Only after that is the checkpoint written. A crash and rerun gives the same files as a clean run.
+- A split between an ATR entry signal and its fill now divides the signal's ATR by the split ratio.
+- The 3-new-entries-a-day limit is also checked on the fill day, so entries delayed by a missing bar cannot add up to more than 3 fills on one day. Exposure and position caps apply at entry only; a position that grows past 20% through price moves is not trimmed (DECIDED).
+- Benchmark curves start at the starting cash before the first open, so the first day's move and the entry costs count. Strategy curves already did, since entries fill the next day.
+- ORB, gap exits: a bar that OPENS beyond the stop or the target exits at the open with that reason; stop-first applies only when both are touched inside one bar.
+- ORB caps: the 20% / 80% limits use current equity (cash + positions at this open), like the daily engine. The 1% risk budget stays on start-of-day equity.
+- ORB, incomplete data: a symbol trades only if its bars reach the session's last bar, and that bar is at 12:55 or later (normal or 13:00 early close). This replaces a "close" exit at whatever bar a download ended on.
+- ORB progress is the newest frozen session, not the last run date, so a night with a failed download is retried. Sessions are only ever frozen after the newest frozen one, so an earlier session can never be inserted later.
+
+Clarifications from the same review (known limitations, no code change):
+- Backtests trade whole shares on split-adjusted history, which is not the share count tradable at the time. Fine for comparing rules, not an exact replica of history.
+- Sizing at a fill reads that same open (size and fill at one price). A real order is sized from an earlier quote; the difference is small next to slippage.
+- ORB signal bars are those STARTING 09:35-11:30, i.e. the last one closes at 11:35.
+- Ledgers (`prices.csv`, `actions.csv`, `signals.csv`, frozen ORB sessions) are the immutable record. The `run.sqlite` files are derived outputs, deleted and rebuilt from the ledgers on every run. Section 8's "no destructive updates" applies to the ledgers.
+- A symbol missing from one day's live download leaves no bar in the ledger for that day (append-only); a pending order for it waits for the next bar. Rare with Yahoo daily data; the nightly log shows it.

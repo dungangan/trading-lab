@@ -1,7 +1,7 @@
 """Data, ledgers and the nightly run for the intraday ORB portfolio.
 
 Layout under data/live/orb/:
-  meta.json               start day, universe, last processed session
+  meta.json               start day, universe, last run's as_of (information only)
   bars/<day>.csv          that session's 5-minute bars, frozen once
   context/<day>.csv       each symbol's pre-open context for that session, frozen once
   run.sqlite              derived: replay of all frozen sessions (trades, notes, equity)
@@ -9,6 +9,10 @@ Layout under data/live/orb/:
 Frozen files are never rewritten, so past ORB results never change. Yahoo keeps
 about 60 days of 5-minute bars: a gap in nightly runs shorter than that is
 caught up automatically; anything older is gone and is reported as missing.
+Progress is the newest FROZEN session, not the date of the last run: a night
+whose download failed is retried by the next run, and sessions are only ever
+frozen after the newest frozen one, so an earlier session never slips in later
+and changes the equity chain.
 """
 
 from __future__ import annotations
@@ -23,7 +27,6 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .models import Bar
 from .orb import DayContext, IBar, OrbConfig, OrbDay, contexts, run_orb
 from .yfinance_source import Fetcher, YFinancePriceSource, yahoo_history
 
@@ -162,7 +165,8 @@ def run_orb_live(data_dir: Path, as_of: date, start: date | None = None,
     meta = (json.loads(meta_file.read_text(encoding="utf-8")) if meta_file.exists()
             else {"start": (start or as_of).isoformat(), "universe": universe or UNIVERSE, "last_day": None})
     first = date.fromisoformat(meta["start"])
-    last = date.fromisoformat(meta["last_day"]) if meta["last_day"] else None
+    frozen = sorted(date.fromisoformat(p.stem) for p in (root / "bars").glob("*.csv"))
+    last = frozen[-1] if frozen else None
     added, missing = [], []
     want_from = max(first, last + timedelta(days=1)) if last else first
     if want_from <= as_of:

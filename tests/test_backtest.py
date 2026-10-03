@@ -58,7 +58,9 @@ def test_buy_and_hold_buys_whole_shares_once_and_marks_to_close():
     days, curve, costs = buy_and_hold(InMemoryPriceSource(bars), ["SPY"], D("10000"))
     # 10000 / (100.05 * 1.0005) = 99.9 -> 99 shares; marked at 100.
     cost = 99 * D("100.05") * D("1.0005")
-    assert curve == [float(D("10000") - cost + 99 * 100)] * 3
+    # The curve starts at the cash before the first open (spec 9 audit, 2026-10-03).
+    assert days == [bars[0].date] + [b.date for b in bars]
+    assert curve == [10000.0] + [float(D("10000") - cost + 99 * 100)] * 3
     assert costs == pytest.approx(float(99 * D("100.05") * D("0.0005") + 99 * D("0.05")))
 
 

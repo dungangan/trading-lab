@@ -11,18 +11,21 @@ Per symbol and session:
     - rising volatility: daily ATR(14) at yesterday's close > its 20-day average
     - opening range (first 5-minute bar, high - low) < 0.5 x ATR(14): "clearly
       below ATR"
-  Entry: the first bar between 09:35 and 11:30 that CLOSES above the opening
-    range high; buy at the NEXT bar's open (never at the signal bar's close).
+  Entry: the first bar STARTING between 09:35 and 11:30 (so closing by 11:35)
+    that CLOSES above the opening range high; buy at the NEXT bar's open (never
+    at the signal bar's close).
   Stop: opening range low. Target: entry + 2 x (entry - stop).
   Exits, checked on every bar from the entry bar on, in this order:
-    - stop: bar low <= stop -> sell at the stop, or at the open if it gapped below
-    - target: bar high >= target -> sell at the target, or at the open if above
-      (stop is checked first: when both lie inside one bar, the order is unknown
+    - bar opens at/below the stop -> sell at the open; at/above the target -> sell
+      at the open (the open comes first, so the order is known)
+    - otherwise low <= stop -> sell at the stop; high >= target -> at the target
+      (stop checked first: when both lie inside one bar, the order is unknown
       and the worse outcome is assumed)
     - close: still open at 16:00 -> sell at the last bar's close. Never overnight.
+      Only symbols whose data runs to the session's close trade at all.
   Size: risk 1% of start-of-day equity: qty = 1% equity / (entry - stop),
-    capped by the section 6 limits (20% per position, 80% total, 4 positions,
-    3 new entries a day), whole shares, cash never negative.
+    capped by the section 6 limits on CURRENT equity (20% per position, 80%
+    total, 4 positions, 3 new entries a day), whole shares, cash never negative.
   Costs: 0.05% slippage and 0.05% commission per side, like the daily engine.
 
 The session is simulated bar by bar after the close (an end-of-day replay).
@@ -42,7 +45,8 @@ from . import risk
 from .models import Bar, FeeModel, RiskConfig
 from .indicators import atr, sma
 
-ENTRY_FROM, ENTRY_UNTIL = time(9, 35), time(11, 30)
+ENTRY_FROM, ENTRY_UNTIL = time(9, 35), time(11, 30)  # signal bars STARTING in this window
+EARLIEST_CLOSE_BAR = time(12, 55)  # last bar of a 13:00 early-close session
 
 
 @dataclass(frozen=True)
@@ -143,11 +147,20 @@ def _floor(x: Decimal) -> int:
 
 
 def simulate_day(day: date, bars: dict[str, list[IBar]], ctx: dict[str, DayContext],
-                 equity: Decimal, cfg: OrbConfig = OrbConfig()) -> OrbDay:
-    """One session, bar by bar, for all symbols. Starts and ends flat."""
+                 equity: Decimal, cfg: OrbConfig = OrbConfig(), require_complete: bool = True) -> OrbDay:
+    """One session, bar by bar, for all symbols. Starts and ends flat.
+
+    Data gate (require_complete): a symbol only trades if its bars run to the
+    session's last bar, and that last bar is at 12:55 or later (a full or an
+    early-close session). Otherwise "flat by the close" would sell at whatever
+    bar the download happened to end on, a price that was not the close. This
+    reads the whole session, so it is a data-quality filter applied before the
+    replay, not a trading decision; the no-lookahead test turns it off."""
     fees, lim = cfg.fees, cfg.limits
     result = OrbDay(day, equity, equity)
     cash = equity
+    ends = [v[-1].ts for v in bars.values() if v]
+    session_end = max(ends) if ends else None
     # --- candidates after the first bar -----------------------------------------
     setups: dict[str, tuple[Decimal, Decimal]] = {}  # symbol -> (range high, range low)
     for sym in sorted(bars):
@@ -159,7 +172,9 @@ def simulate_day(day: date, bars: dict[str, list[IBar]], ctx: dict[str, DayConte
         if abs(gap) < cfg.min_gap:
             continue  # not "in play": no note, most symbols on most days
         why = None
-        if c.first_bar_volume_avg is None:
+        if require_complete and (session_end.time() < EARLIEST_CLOSE_BAR or bars[sym][-1].ts != session_end):
+            why = f"incomplete session data (last bar {bars[sym][-1].ts:%H:%M})"
+        elif c.first_bar_volume_avg is None:
             why = "not enough volume history"
         elif b0.volume < cfg.min_rel_volume * c.first_bar_volume_avg:
             why = f"first-bar volume {b0.volume} < {cfg.min_rel_volume} x avg {c.first_bar_volume_avg:.0f}"
@@ -215,10 +230,13 @@ def simulate_day(day: date, bars: dict[str, list[IBar]], ctx: dict[str, DayConte
             elif not entries_ok:
                 note = entries_why
             else:
-                exposure = sum(p["qty"] * by_ts[s][ts].open if ts in by_ts[s] else p["qty"] * p["raw"]
-                               for s, p in open_pos.items())
-                risk_qty = _floor(cfg.risk_pct * equity / (price - lo))  # 1% of equity at risk
-                cap_qty = risk.size_position(equity, exposure, price, lim.max_position_pct, lim.max_exposure_pct)
+                exposure = sum((p["qty"] * by_ts[s][ts].open if ts in by_ts[s] else p["qty"] * p["raw"]
+                                for s, p in open_pos.items()), Decimal("0"))
+                # Risk budget: 1% of START-of-day equity (spec 12). Section 6 caps:
+                # CURRENT equity, marked at this open, like the daily engine.
+                risk_qty = _floor(cfg.risk_pct * equity / (price - lo))
+                cap_qty = risk.size_position(cash + exposure, exposure, price,
+                                             lim.max_position_pct, lim.max_exposure_pct)
                 cash_qty = risk.max_affordable_qty(cash, price, fees.commission_rate)
                 qty = min(risk_qty, cap_qty, cash_qty)
                 if qty <= 0:
@@ -238,11 +256,17 @@ def simulate_day(day: date, bars: dict[str, list[IBar]], ctx: dict[str, DayConte
             if b is None:
                 continue
             p = open_pos[sym]
-            stop_raw = risk.stop_fill_price(b.open, b.low, p["stop"])  # same gap rule as the daily engine
-            if stop_raw is not None:
-                sell(sym, b, stop_raw, "stop")
+            # The open is the bar's first price, so a gap through either level is
+            # known to come first. Only when both are touched INSIDE the bar is the
+            # order unknown; then the stop (the worse outcome) is assumed.
+            if b.open <= p["stop"]:
+                sell(sym, b, b.open, "stop")
+            elif b.open >= p["target"]:
+                sell(sym, b, b.open, "target")
+            elif b.low <= p["stop"]:
+                sell(sym, b, p["stop"], "stop")
             elif b.high >= p["target"]:
-                sell(sym, b, max(b.open, p["target"]), "target")
+                sell(sym, b, p["target"], "target")
         # 3. signals on this bar's close -> pending for the next bar
         for sym in sorted(setups):
             b = by_ts[sym].get(ts)

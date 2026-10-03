@@ -132,3 +132,42 @@ def test_live_run_is_idempotent_and_never_rewrites_history(tmp_path):
         assert storage.load_fills(conn) == p.result.fills
         conn.close()
     assert "2026-10-06,dividend,1.5" in (tmp_path / "live" / "actions.csv").read_text()
+
+
+def test_catch_up_over_a_dividend_writes_as_traded_prices(tmp_path):
+    # First run a week late: the download is already adjusted for the SPY dividend
+    # inside the catch-up window, but the ledger must hold the prices as traded.
+    fake, raw, ex = _setup(tmp_path)
+    d2 = date(2026, 10, 8)
+    fake.today = d2
+    run_live(tmp_path, ny(d2, 19), fetch=fake, paper_start=date(2026, 10, 1), symbols=["SPY", "QQQ"],
+             portfolios=["sma50_200"])
+    from trading_lab.sources import CsvPriceSource
+    ledger = {(b.symbol, b.date): b for b in CsvPriceSource(tmp_path / "live" / "prices.csv").bars()}
+    traded = {(b.symbol, b.date): b for s in raw for b in raw[s] if date(2026, 10, 1) <= b.date <= d2}
+    assert ledger.keys() == traded.keys() and any(d < ex for _, d in ledger)
+    for k, b in traded.items():
+        for f in ("open", "high", "low", "close"):
+            assert abs(getattr(ledger[k], f) - getattr(b, f)) <= D("0.0002"), (k, f)
+
+
+def test_crash_between_ledger_writes_then_rerun_gives_the_clean_result(tmp_path, monkeypatch):
+    import trading_lab.live as live
+
+    fake, raw, ex = _setup(tmp_path)
+    d1 = date(2026, 10, 2)
+    fake.today = d1
+    first = dict(paper_start=d1 - timedelta(days=150), symbols=["SPY", "QQQ"], portfolios=["test_sma5_20"])
+    clean = run_live(tmp_path / "clean", ny(d1, 19), fetch=fake, **first)
+
+    real = live._append_signals
+    monkeypatch.setattr(live, "_append_signals", lambda *a: (_ for _ in ()).throw(OSError("power cut")))
+    try:  # prices and actions are written, signals and the checkpoint are not
+        run_live(tmp_path / "crash", ny(d1, 19), fetch=fake, **first)
+    except OSError:
+        pass
+    monkeypatch.setattr(live, "_append_signals", real)
+    retry = run_live(tmp_path / "crash", ny(d1, 19), fetch=fake, **first)
+    assert retry.portfolios[0].result == clean.portfolios[0].result
+    for f in ("prices.csv", "test_sma5_20/signals.csv"):
+        assert (tmp_path / "crash" / "live" / f).read_bytes() == (tmp_path / "clean" / "live" / f).read_bytes()

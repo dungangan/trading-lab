@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from trading_lab.orb import DayContext, IBar, OrbConfig, run_orb, simulate_day
+from trading_lab.orb import DayContext, IBar, run_orb, simulate_day
 
 NY = ZoneInfo("America/New_York")
 DAY = date(2026, 9, 14)
@@ -121,12 +121,15 @@ def test_no_lookahead_cutting_the_session_changes_nothing_before_the_cut():
     syms = [f"S{i}" for i in range(12)]
     full_bars = {s: random_session(s, seed=i) for i, s in enumerate(syms)}
     ctx = {s: DayContext(D("100"), D("3"), D("2"), D("1000")) for s in syms}
-    full = simulate_day(DAY, full_bars, ctx, D("10000"))
+    # The completeness gate reads the whole session on purpose (a data filter, not
+    # a decision); it is off here so a cut session is still simulated.
+    full = simulate_day(DAY, full_bars, ctx, D("10000"), require_complete=False)
     assert len(full.trades) >= 3, "scenario must trade"
     t0 = full_bars["S0"][0].ts
     for k in range(2, 78):
         cut = t0 + timedelta(minutes=5 * k)
-        part = simulate_day(DAY, {s: [b for b in v if b.ts < cut] for s, v in full_bars.items()}, ctx, D("10000"))
+        part = simulate_day(DAY, {s: [b for b in v if b.ts < cut] for s, v in full_bars.items()}, ctx, D("10000"),
+                            require_complete=False)
         done_before = [t for t in full.trades if t.exit_ts < cut and t.exit_reason != "close"]
         assert [t for t in part.trades if t.exit_reason != "close"] == done_before, f"lookahead at {cut.time()}"
         # Entries (sorted: the trade list is in exit order, and a cut moves exits to its end)
